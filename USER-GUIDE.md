@@ -133,6 +133,8 @@ Some stations allow the player to process their sound; others do not.
 
 When bypassed, **Retry radio with EQ** appears in the sound panel. Most stations that refuse once will refuse again.
 
+The player also watches for a station that seems to play through the EQ but delivers only silence to it, which can happen with some streams on the iPhone. After about 8 seconds of such silence it switches that station to direct playback, so you hear it, and the status explains why.
+
 ### When a station drops
 
 The player reconnects by itself up to three times, then stops and shows **Retry station**. The message lists possible causes; the browser does not say which one applies. Pause, Stop, choosing another station or starting local music cancels any reconnection.
@@ -301,6 +303,17 @@ Set up favourites, their order and playlists while parked. Use the steering-whee
 - **Everything is stored per device and per browser:** music library, playlists, queue, radio favourites, followed podcasts and listening positions, listening profiles and settings.
 - Your iPhone, Mac and work laptop each keep their own set. Nothing syncs between them.
 - **Local music never leaves the device.** Network connections are made only for radio and podcast searches, and for radio and podcast playback. Podcast searches go to Apple's podcast directory.
+- **Updating the player does not touch your data.** What starts empty is a *new copy* of the app: a newly added Home Screen icon, the installed app compared with a browser tab, Safari compared with Chrome, or another device.
+
+### Backing up and moving your settings
+
+At the bottom of the side panel, open **Back up or restore settings**.
+
+- **Back up now** saves a small file holding your favourite stations (in their order), listening profiles, followed podcasts and where you stopped in each episode. On the iPhone the share sheet opens: choose **Save to Files**, for example to iCloud Drive. On a computer the file goes to Downloads. The name is like *RIKU-backup-2026-11-28.json*.
+- **Restore from a backup** reads such a file and **adds** whatever is missing. Nothing already on the device is changed or removed, so it is safe to restore more than once.
+- Use it to keep a safe copy, before removing a Home Screen icon, and to copy your setup from the Mac to the iPhone (save the file to iCloud Drive on the Mac, restore it on the phone).
+- Music files are not included; keep your originals on the Mac.
+
 - **The library is a working copy, not a backup.** A browser can clear stored data, for example when the device runs short of space or when website data is cleared. Keep your original music files.
 - The Library tab shows how much storage is in use.
 
@@ -329,7 +342,7 @@ Updating replaces only the player. Your stored music, favourites and profiles st
 | Problem | What to try |
 |---|---|
 | No sound after pressing Play | Press Play again; browsers need a tap before audio starts. Check Mute and the volume slider |
-| Chip says **AUDIO SUSPENDED** | Press Play. This happens after a phone call or when the browser paused audio |
+| Chip says **AUDIO SUSPENDED**, or the sound stopped after a phone call | Tap anywhere in the player: the sound continues where it was. Something you had stopped yourself does not restart |
 | Changing headphones makes no audible difference | Check the EQ lamp is green and **EQ on** is ticked. On radio, check the chip does not say **EQ BYPASSED**. Run the "Quieter" test |
 | A podcast episode will not play | The host may be unavailable or block web players. Try another episode; if all fail, the host is the likely cause |
 | Podcast search says the directory could not be reached | Check the internet connection, then try again later |
@@ -339,6 +352,7 @@ Updating replaces only the player. Your stored music, favourites and profiles st
 | A file is refused at import | This browser cannot decode that format. Try another browser, or convert the file |
 | The phone still shows an old version | Open the player while connected and check the version number. If the network was slow, wait for the update notice and press Reload now |
 | The player does not open at all without a connection | It must have been opened once online since the offline feature was added |
+| Favourites, profiles or followed podcasts are gone | You are probably in a different copy of the app (new icon, other browser, other device). Restore them from a backup |
 | Imported music has disappeared | The browser cleared its stored data. Import the files again from your originals |
 | Peak lamp flashes red | Lower the tone faders, or set the preamp to Auto |
 | Tone faders are hard to move on the phone | Use Compact off, hold the fader cap, and slide vertically |
@@ -355,7 +369,7 @@ Updating replaces only the player. Your stored music, favourites and profiles st
 - RIKU cannot appear on a car's built-in screen (CarPlay or Android Auto); that requires a native app.
 - Playback with the phone locked depends on the browser and may stop on some stations.
 - Offline, radio and podcasts cannot play; only music imported into the library.
-- There is no backup or sync of settings between devices yet.
+- Settings move between devices with a backup file, not automatically.
 
 ---
 
