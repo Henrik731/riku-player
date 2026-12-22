@@ -98,6 +98,7 @@ Editing details changes the library entry only. Your original file is never rewr
 - **Save queue as playlist** stores the current queue under a name.
 - **Load** brings a saved playlist back. If a track was deleted from the library, the rest loads and you are told how many were skipped.
 - The queue is restored when you reopen the player. It never starts playing by itself.
+- The player also reopens on the tab you used last. If you were listening to radio, that station is shown and **Play** starts it.
 
 ---
 
@@ -137,7 +138,11 @@ The player also watches for a station that seems to play through the EQ but deli
 
 ### When a station drops
 
-The player reconnects by itself up to three times, then stops and shows **Retry station**. The message lists possible causes; the browser does not say which one applies. Pause, Stop, choosing another station or starting local music cancels any reconnection.
+If a station was playing and the connection is lost, for example in a tunnel, the player keeps trying to reconnect for up to **ten minutes**: quickly at first, then about every ten seconds. Your equaliser stays on when the station returns.
+
+A station that has not played at all is tried a few times, then the player stops and shows **Retry station**. The message lists possible causes; the browser does not say which one applies. Pause, Stop, choosing another station or starting local music cancels any reconnection.
+
+With the phone locked, the phone itself may stop the player from reconnecting. Car mode avoids this by keeping the screen on.
 
 In radio mode, **Next and Previous switch between your favourite stations**, in the order of the favourites list, wrapping round at the ends. This works with the on-screen buttons, the lock screen and, where the phone passes them on, headphone or steering-wheel buttons.
 
@@ -168,6 +173,7 @@ Open the **Podcasts** tab.
 - In a podcast, **Previous and Next skip back 15 seconds and forward 30 seconds**, on screen, on the lock screen, in car mode and with the car's own buttons.
 - The episode and podcast name appear on the lock screen and the car display.
 - Episodes stream from each podcast's own host; nothing is downloaded, so you need an internet connection.
+- If the connection is lost, the player keeps trying for up to ten minutes and continues from the same place.
 - Starting radio or your own music stops the podcast and remembers the place.
 
 ### Podcasts and the equaliser
@@ -309,8 +315,10 @@ Set up favourites, their order and playlists while parked. Use the steering-whee
 
 At the bottom of the side panel, open **Back up or restore settings**.
 
-- **Back up now** saves a small file holding your favourite stations (in their order), listening profiles, followed podcasts and where you stopped in each episode. On the iPhone the share sheet opens: choose **Save to Files**, for example to iCloud Drive. On a computer the file goes to Downloads. The name is like *RIKU-backup-2026-11-28.json*.
-- **Restore from a backup** reads such a file and **adds** whatever is missing. Nothing already on the device is changed or removed, so it is safe to restore more than once.
+- **Back up now** saves a small file holding your favourite stations (in their order), listening profiles, current sound settings, playlists, followed podcasts and where you stopped in each episode. On the iPhone the share sheet opens: choose **Save to Files**, for example to iCloud Drive. On a computer the file goes to Downloads. The name is like *RIKU-backup-2026-11-28.json*.
+- **Restore from a backup** reads such a file and **adds** whatever is missing. Nothing you have saved on the device is changed or removed, so it is safe to restore more than once.
+- **Sound settings** from the backup are applied only if the device still has the untouched starting sound. Otherwise they are added as a listening profile called *Backup* with the date.
+- **Playlists** need their music. Import the music on the new device first, then restore. If some tracks were missing, import them and restore the same backup again: the playlist is completed.
 - Use it to keep a safe copy, before removing a Home Screen icon, and to copy your setup from the Mac to the iPhone (save the file to iCloud Drive on the Mac, restore it on the phone).
 - Music files are not included; keep your originals on the Mac.
 
@@ -342,7 +350,8 @@ Updating replaces only the player. Your stored music, favourites and profiles st
 | Problem | What to try |
 |---|---|
 | No sound after pressing Play | Press Play again; browsers need a tap before audio starts. Check Mute and the volume slider |
-| Chip says **AUDIO SUSPENDED**, or the sound stopped after a phone call | Tap anywhere in the player: the sound continues where it was. Something you had stopped yourself does not restart |
+| Chip says **AUDIO SUSPENDED**, or the sound stopped after a phone call | Press Play, on the lock screen or in the player, or tap an empty part of the player. Radio reconnects to the live stream; music and podcasts continue where they were. Something you had stopped yourself does not restart when you tap |
+| The volume slider does nothing on the iPhone | This happens when the chip says **EQ BYPASSED**, because the iPhone does not let web pages set the volume of direct playback. Use the phone's volume buttons. Mute works |
 | Changing headphones makes no audible difference | Check the EQ lamp is green and **EQ on** is ticked. On radio, check the chip does not say **EQ BYPASSED**. Run the "Quieter" test |
 | A podcast episode will not play | The host may be unavailable or block web players. Try another episode; if all fail, the host is the likely cause |
 | Podcast search says the directory could not be reached | Check the internet connection, then try again later |
