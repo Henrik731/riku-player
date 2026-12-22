@@ -627,7 +627,7 @@ body[data-finish="champagne"] .soundfold > summary { background: linear-gradient
     <details class="backup" id="backupBox">
       <summary>Back up or restore settings</summary>
       <div class="stack">
-        <p class="note">A backup holds your favourite stations, listening profiles, followed podcasts and where you stopped in each episode. Music files are not included. Use it to keep a safe copy, or to copy your setup to another device. Restoring only adds what is missing; nothing already here is changed or removed.</p>
+        <p class="note">A backup holds your favourite stations, listening profiles, current sound settings, playlists, followed podcasts and where you stopped in each episode. Music files are not included: import them on the other device first, so that playlists can find their tracks. Use it to keep a safe copy, or to copy your setup to another device. Restoring only adds what is missing; nothing already here is changed or removed.</p>
         <div class="row">
           <button class="btn small" id="bkSave" type="button">Back up now</button>
           <button class="btn small" id="bkLoadBtn" type="button">Restore from a backup</button>
@@ -1229,44 +1229,60 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
    * Every asynchronous callback checks a generation number, so discarded elements and cancelled timers cannot act. */
   class Session {
     constructor(o) {
-      this.o = Object.assign({ connectMs: 12000, bufferMs: 15000, stableMs: 30000, backoff: [1000, 3000, 6000], setTimer: (f, ms) => setTimeout(f, ms), clearTimer: (t) => clearTimeout(t) }, o);
+      // keepMs: a station that has already played is retried for this long after the connection is lost, every longMs once the quick retries are used up
+      this.o = Object.assign({ connectMs: 12000, bufferMs: 15000, stableMs: 30000, keepMs: 600000, longMs: 10000, lookupMs: 6000, online: () => typeof navigator === 'undefined' || navigator.onLine !== false, now: () => Date.now(), backoff: [1000, 3000, 6000], setTimer: (f, ms) => setTimeout(f, ms), clearTimer: (t) => clearTimeout(t) }, o);
       this.state = 'stopped'; this.msg = ''; this.station = null; this.original = null; this.direct = false; this.eqFailReason = ''; this.wanted = false;
-      this.gen = 0; this.epoch = 0; this.retries = 0; this.alts = null; this.a = null; this.detach = null; this.timers = []; this.noEq = new Set(); this.since = 0;
+      this.gen = 0; this.epoch = 0; this.retries = 0; this.alts = null; this.a = null; this.detach = null; this.timers = []; this.since = 0;
+      this.noEq = new Map();       // stations known to refuse the EQ connection -> why. Entered only once direct playback has actually worked.
+      this.eqOk = new Set();       // stations that have played through the EQ: a later failure is the network, not a refusal
+      this.tryDirect = new Set(); this.heard = false; this.lostAt = 0; this.interrupted = false; this.spare = null; this.evs = [];
     }
     set(state, msg) { this.state = state; if (msg !== undefined) this.msg = msg; this.o.onChange(this); }
     timer(fn, ms) { const g = this.gen, t = this.o.setTimer(() => { if (g === this.gen) fn(); }, ms); this.timers.push(t); return t; }
     release() {                     // invalidate callbacks, cancel timers, free the element and its audio node
-      this.gen++; for (const t of this.timers) this.o.clearTimer(t); this.timers = [];
+      this.gen++; for (const t of this.timers) this.o.clearTimer(t); this.timers = []; this.interrupted = false;
+      for (const [a, ev, fn] of this.evs) if (a.removeEventListener) a.removeEventListener(ev, fn); this.evs = [];
       if (this.detach) { try { this.detach(); } catch (e) {} this.detach = null; }
       if (this.a) { const a = this.a; this.a = null; try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) {} }
     }
-    play(station) { this.release(); this.epoch++; this.station = this.original = station; this.wanted = true; this.retries = 0; this.alts = null; this.connect(); }
+    play(station) { this.release(); this.epoch++; this.station = this.original = station; this.wanted = true; this.retries = 0; this.alts = null; this.heard = false; this.lostAt = 0; this.spare = null; this.tryDirect.clear(); this.connect(); }
     /* Keep listening, but without the EQ engine: used when the engine gets only silence from this station. */
-    fallbackDirect(reason) { if (!this.station || this.direct || !this.wanted) return; this.noEq.add(this.station.url); this.eqFailReason = reason; this.connect(); }
+    fallbackDirect(reason) { if (!this.station || this.direct || !this.wanted) return; this.noEq.set(this.station.url, reason); this.connect(); }
+    /* The device is online again: do not wait for the next retry. */
+    nudge() { if (this.wanted && this.state === 'recovering' && !this.a) this.connect(); }
     retryWithEq() { if (!this.original) return; this.noEq.delete(this.original.url); this.play(this.original); }
     pause() { if (!this.station) return; this.release(); this.epoch++; this.wanted = false; this.set('paused', 'Paused. Play reconnects to the live stream.'); }
     stop() { this.release(); this.epoch++; this.wanted = false; this.set('stopped', ''); }
     active() { return ['connecting', 'playing', 'buffering', 'recovering'].indexOf(this.state) >= 0; }
     connect() {
       this.release();
-      const st = this.station, useEq = this.o.eqAvailable() && !this.noEq.has(st.url), gen = this.gen;
-      this.direct = !useEq; if (useEq) this.eqFailReason = '';
-      this.set(this.retries || this.alts ? 'recovering' : 'connecting', this.retries ? 'Reconnecting to ' + st.name + ' (attempt ' + this.retries + ' of ' + this.o.backoff.length + ')…' : 'Connecting to ' + st.name + (useEq ? '…' : ' without EQ…'));
-      const a = this.o.createAudio(); this.a = a; a.preload = 'none';
-      if (useEq) { a.crossOrigin = 'anonymous'; try { this.detach = this.o.attachEq(a); } catch (e) { this.noEq.add(st.url); this.eqFailReason = 'the audio engine refused the stream'; return this.connect(); } }
+      const st = this.station, useEq = this.o.eqAvailable() && !this.noEq.has(st.url) && !this.tryDirect.has(st.url), gen = this.gen;
+      this.direct = !useEq; if (useEq) this.eqFailReason = ''; else if (this.noEq.has(st.url)) this.eqFailReason = this.noEq.get(st.url);
+      this.set(this.retries || this.alts || this.heard ? 'recovering' : 'connecting', this.retries > this.o.backoff.length || (this.heard && !this.retries) ? 'Reconnecting to ' + st.name + '…' : this.retries ? 'Reconnecting to ' + st.name + ' (attempt ' + this.retries + ' of ' + this.o.backoff.length + ')…' : 'Connecting to ' + st.name + (useEq ? '…' : ' without EQ…'));
+      // Reconnecting reuses the element the user started: a phone may refuse to start a new one without another tap.
+      const a = this.spare && this.spare.eq === useEq ? this.spare.a : this.o.createAudio(); this.a = a; this.spare = { a: a, eq: useEq }; a.preload = 'none';
+      if (useEq) { a.crossOrigin = 'anonymous'; try { this.detach = this.o.attachEq(a); } catch (e) { this.noEq.set(st.url, 'the audio engine refused the stream'); return this.connect(); } }
       else this.o.prepareDirect(a);
-      const on = (ev, fn) => a.addEventListener(ev, () => { if (gen === this.gen) fn(); });
+      const on = (ev, fn) => { const h = () => { if (gen === this.gen) fn(); }; a.addEventListener(ev, h); this.evs.push([a, ev, h]); };
       let tBuf = null;
       on('playing', () => {
         if (tBuf) { this.o.clearTimer(tBuf); tBuf = null; }
+        this.interrupted = false; this.heard = true;
+        if (!this.direct) this.eqOk.add(st.url); else if (this.tryDirect.has(st.url)) this.noEq.set(st.url, this.eqFailReason);   // direct works where the EQ connection did not
         if (this.state !== 'playing') { if (!this.since || this.state !== 'buffering') this.since = Date.now(); this.set('playing', this.direct ? 'Playing directly. EQ is bypassed for this station.' : 'Playing through the EQ engine.'); }
-        if (!this.stableSet) { this.stableSet = true; this.timer(() => { this.retries = 0; this.stableSet = false; }, this.o.stableMs); }
+        if (!this.stableSet) { this.stableSet = true; this.timer(() => { this.retries = 0; this.lostAt = 0; this.stableSet = false; }, this.o.stableMs); }
       });
       on('waiting', () => { if (this.state === 'playing') { this.set('buffering', 'Buffering…'); tBuf = this.timer(() => this.fail('it kept buffering for ' + Math.round(this.o.bufferMs / 1000) + ' seconds'), this.o.bufferMs); } });
+      /* Paused, but not by this player: a phone call, Siri, headphones or the car disconnecting. If the device resumes by itself, 'playing' follows. */
+      on('pause', () => {
+        if (a.ended || a.paused === false || !this.wanted || !this.active()) return;
+        if (tBuf) { this.o.clearTimer(tBuf); tBuf = null; }
+        this.interrupted = true; this.set('paused', 'Paused by this device, for example for a call. Play reconnects to the live stream.');
+      });
       on('error', () => this.fail('the browser reported a media error' + (a.error && a.error.code ? ' (code ' + a.error.code + ')' : '')));
       on('ended', () => this.fail('the stream ended unexpectedly'));
       this.stableSet = false;
-      this.timer(() => { if (this.state !== 'playing' && this.state !== 'buffering') this.fail('no sound arrived within ' + Math.round(this.o.connectMs / 1000) + ' seconds'); }, this.o.connectMs);
+      this.timer(() => { if (!this.interrupted && this.state !== 'playing' && this.state !== 'buffering') this.fail('no sound arrived within ' + Math.round(this.o.connectMs / 1000) + ' seconds'); }, this.o.connectMs);
       a.src = st.url;
       let p; try { p = a.play(); } catch (e) { return this.fail('playback could not start'); }
       if (p && p.catch) p.catch((e) => {
@@ -1275,23 +1291,26 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
       });
     }
     fail(reason) {
-      const st = this.station, wasEq = !this.direct, heard = this.state === 'playing' || this.state === 'buffering';
+      const st = this.station, wasEq = !this.direct, heard = this.state === 'playing' || this.state === 'buffering', interrupted = this.interrupted;
       this.release();
       if (!this.wanted) return;
-      if (wasEq && !heard) {        // the EQ-compatible attempt never produced sound: try once without EQ
-        this.noEq.add(st.url); this.eqFailReason = reason; return this.connect();
+      if (interrupted) { this.wanted = false; this.set('paused', 'Paused. Play reconnects to the live stream.'); return; }
+      if (wasEq && !heard && !this.eqOk.has(st.url)) {        // the EQ-compatible attempt never produced sound: try without EQ
+        this.tryDirect.add(st.url); this.eqFailReason = reason; return this.connect();
       }
+      if (this.heard && !this.lostAt) this.lostAt = this.o.now();
       if (this.retries < this.o.backoff.length) {
         const wait = this.o.backoff[this.retries]; this.retries++;
         this.set('recovering', 'Lost ' + st.name + ': ' + reason + '. Trying again in ' + Math.round(wait / 1000) + ' s (attempt ' + this.retries + ' of ' + this.o.backoff.length + ').');
         this.timer(() => this.connect(), wait); return;
       }
-      if (this.alts === null && this.o.findAlternatives) {
-        const epoch = this.epoch; this.alts = [];
+      if (this.alts === null && this.o.findAlternatives && (!this.heard || this.o.online())) {
+        const epoch = this.epoch, g = this.gen, persist = this.heard; if (!persist) this.alts = [];
         this.set('recovering', 'Looking for another directory entry for ' + st.name + '…');
-        Promise.resolve().then(() => this.o.findAlternatives(this.original)).catch(() => []).then((list) => {
-          if (epoch !== this.epoch || !this.wanted) return;
-          this.alts = list || []; this.nextAlt(reason);
+        const lookup = Promise.resolve().then(() => this.o.findAlternatives(this.original)).then((l) => l || []).catch(() => (persist ? null : []));   // null: directory not reached, ask again later
+        (persist ? Promise.race([lookup, new Promise((r) => this.timer(() => r(null), this.o.lookupMs))]) : lookup).then((list) => {
+          if (epoch !== this.epoch || g !== this.gen || !this.wanted) return;
+          this.alts = list; this.nextAlt(reason);
         });
         return;
       }
@@ -1299,6 +1318,11 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
     }
     nextAlt(reason) {
       if (this.alts && this.alts.length) { this.station = this.alts.shift(); return this.connect(); }
+      if (this.heard && this.o.now() - this.lostAt < this.o.keepMs) {   // it was playing: most likely no signal, so keep trying
+        this.station = this.original; this.retries++;
+        this.set('recovering', 'No connection to ' + this.original.name + '. Still trying…');
+        this.timer(() => this.connect(), this.o.longMs); return;
+      }
       this.wanted = false; this.station = this.original;
       this.set('failed', 'Could not play ' + this.original.name + '. Last problem: ' + reason + '. The browser does not say why. Possible causes: the station is off air, it uses a format this browser cannot play, it does not accept connections from web pages or from your region, or your network blocks it.');
     }
@@ -1450,7 +1474,7 @@ for (const it of HP.items) {
 let uid = 1;
 const state = {
   queue: [], index: -1, intent: 'stop', loading: false, order: [],
-  shuffle: false, repeat: 'off', volume: 0.8, muted: false, mode: 'local',
+  shuffle: false, repeat: 'off', volume: 0.8, muted: false, mode: 'local', interrupted: false,
   eq: { enabled: true, presetId: 'flat', name: '', source: '', baseText: '', filters: [], sourcePreamp: null, sourcePreampRaw: null, preampMode: 'auto', manualPreamp: 0, tone: [0, 0, 0, 0, 0] },
 };
 const E = { ctx: null, fatal: null, eqError: null, branches: [], retiring: 0, sig: 0, lastMeasure: null, measuring: false };
@@ -1610,9 +1634,13 @@ function applyVolume() {
   const g = state.muted ? 0 : state.volume * state.volume;
   if (E.ctx) { E.vol.gain.setTargetAtTime(g, E.ctx.currentTime, 0.015); el.volume = 1; }
   else { try { el.volume = g; } catch (e) {} }
-  if (radio.a && radio.direct) { try { radio.a.volume = g; } catch (e) {} }
-  if (pod.a && pod.direct) { try { pod.a.volume = g; } catch (e) {} }
+  if (radio.a && radio.direct) directVolume(radio.a);
+  if (pod.a && pod.direct) directVolume(pod.a);
 }
+/* Direct playback has no volume stage of ours. iPhones ignore an element's volume, so mute (and volume 0) also use its own mute switch. */
+function directVolume(a) { try { a.muted = state.muted || state.volume === 0; a.volume = state.muted ? 0 : state.volume * state.volume; } catch (e) {} }
+const srcNodes = new WeakMap();   // an audio element can be given to the engine only once, so its node is kept for reconnections
+function attachEngine(a) { let n = srcNodes.get(a); if (!n) { n = E.ctx.createMediaElementSource(a); srcNodes.set(a, n); } n.connect(E.eqIn); return () => { try { n.disconnect(); } catch (e) {} }; }
 function routing() {
   if (E.fatal) return { code: 'direct', cls: 'warn', chip: 'EQ BYPASSED', text: 'Direct playback: ' + E.fatal + '. The EQ, preamp and spectrum display are not in the signal path.' };
   if (state.mode === 'podcast' && pod.direct && podActive()) return { code: 'direct', cls: 'warn', chip: 'EQ BYPASSED', text: 'Direct podcast playback: ' + (pod.eqFail ? pod.eqFail + '.' : 'the audio engine is not available.') + ' The EQ, preamp and spectrum are bypassed for this episode. The setup below is selected but not applied.' };
@@ -1660,7 +1688,8 @@ async function showCover(id, token) {
 async function loadTrack(i, autoplay) {
   const q = state.queue[i]; if (!q) return;
   if (autoplay && state.mode !== 'local') { radio.stop(); podStop(); state.mode = 'local'; }
-  const token = ++loadToken; state.index = i; state.loading = true; counted = false;
+  const token = ++loadToken; state.index = i; state.loading = true; state.interrupted = false; counted = false;
+  if (autoplay) saveLast();
   state.intent = autoplay ? 'play' : (state.intent === 'play' ? 'pause' : state.intent);
   // Start the audio engine inside the user's click, before any asynchronous storage read.
   if (autoplay) { ensureCtx(); if (E.ctx && E.ctx.state !== 'running') E.ctx.resume().catch(() => {}); }
@@ -1703,10 +1732,10 @@ function play() {
     if (n < 0) { playerMsg('No playable track in the queue.'); return; }
     loadTrack(n, true); return;
   }
-  state.intent = 'play'; startPlayback();
+  state.intent = 'play'; state.interrupted = false; saveLast(); startPlayback();
 }
-function pause() { if (state.mode === 'podcast') { if (pod.a) pod.a.pause(); return; } state.intent = 'pause'; el.pause(); renderAll(); }
-function stop() { if (state.mode === 'podcast') { podStop(); podSet('stopped', pod.ep ? 'Stopped. Play continues from where you stopped.' : ''); return; } if (state.mode === 'radio') { radio.stop(); renderAll(); return; } state.intent = 'stop'; el.pause(); try { el.currentTime = 0; } catch (e) {} renderAll(); }
+function pause() { if (state.mode === 'podcast') { podPause(); return; } state.intent = 'pause'; state.interrupted = false; el.pause(); renderAll(); }
+function stop() { if (state.mode === 'podcast') { podStop(); podSet('stopped', pod.ep ? 'Stopped. Play continues from where you stopped.' : ''); return; } if (state.mode === 'radio') { radio.stop(); renderAll(); return; } state.intent = 'stop'; state.interrupted = false; el.pause(); try { el.currentTime = 0; } catch (e) {} renderAll(); }
 function toggle() { if (state.mode === 'podcast') { if (podActive()) pause(); else podResume(); return; } if (state.mode === 'radio' && radio.station) { if (radio.active()) radio.pause(); else startRadio(radio.original || radio.station); return; } if (state.intent === 'play' && !el.paused) pause(); else play(); }
 /* In radio mode, Next and Previous step through the favourites list, in its order, wrapping at the ends. */
 function radioStep(dir) {
@@ -1721,7 +1750,7 @@ function next(auto) {
   if (state.mode === 'radio') { radioStep(1); return; }
   const n = step(1, state.repeat === 'all');
   if (n < 0) { if (auto) stop(); else playerMsg('End of the queue.'); return; }
-  loadTrack(n, state.intent === 'play' || auto);
+  loadTrack(n, state.intent === 'play' || state.interrupted || auto);
 }
 function prev() {
   if (state.mode === 'podcast') { podSkip(-15); return; }
@@ -1729,7 +1758,7 @@ function prev() {
   if (el.currentTime > 3) { el.currentTime = 0; return; }
   const n = step(-1, state.repeat === 'all');
   if (n < 0) { try { el.currentTime = 0; } catch (e) {} return; }
-  loadTrack(n, state.intent === 'play');
+  loadTrack(n, state.intent === 'play' || state.interrupted);
 }
 el.addEventListener('ended', () => { if (state.repeat === 'one') { el.currentTime = 0; startPlayback(); } else next(true); });
 el.addEventListener('error', () => {
@@ -1742,6 +1771,9 @@ el.addEventListener('error', () => {
 });
 for (const ev of ['playing', 'pause', 'waiting', 'canplay', 'loadedmetadata', 'durationchange', 'emptied']) {
   el.addEventListener(ev, () => {
+    // Paused although nobody pressed Pause: a call, Siri, or headphones/car disconnecting. Show it as paused, so that Play plays.
+    if (ev === 'pause' && state.mode === 'local' && state.intent === 'play' && !state.loading && el.paused && !el.ended && !el.error && el.getAttribute('src')) { state.intent = 'pause'; state.interrupted = true; }
+    if (ev === 'playing' && state.mode === 'local' && state.interrupted) { state.intent = 'play'; state.interrupted = false; wakeEngine(); }
     if (ev === 'canplay' || ev === 'playing') state.loading = false;
     const q = current(), m = q && meta(q.trackId);
     if (m && Number.isFinite(el.duration) && !Number.isFinite(m.duration)) { m.duration = el.duration; persistMeta(m); renderQueue(); }
@@ -1752,7 +1784,10 @@ for (const ev of ['playing', 'pause', 'waiting', 'canplay', 'loadedmetadata', 'd
 el.addEventListener('timeupdate', renderTime);
 
 /* ---------- queue ---------- */
+/* Adding music while a stopped station or episode is only being shown: Play should now play the music. */
+function leaveIdleStream() { if ((state.mode === 'radio' && (radio.state === 'stopped' || radio.state === 'failed')) || (state.mode === 'podcast' && (pod.state === 'stopped' || pod.state === 'failed'))) state.mode = 'local'; }
 function enqueue(ids) {
+  if (ids.length) leaveIdleStream();
   for (const id of ids) state.queue.push({ qid: uid++, trackId: id, failed: false });
   makeOrder(); saveQueue();
   if (ids.length && state.index < 0) loadTrack(state.queue.length - ids.length, false); else renderAll();
@@ -1768,6 +1803,7 @@ function removeTrack(i) {            // queue only: the library copy stays
   state.queue.splice(i, 1); makeOrder(); saveQueue(); renderAll();
 }
 function setQueue(ids, autoplay) {
+  if (ids.length) leaveIdleStream();
   unload(); state.queue = ids.map((id) => ({ qid: uid++, trackId: id, failed: false })); makeOrder(); saveQueue();
   if (ids.length) loadTrack(0, !!autoplay); else renderAll();
 }
@@ -1956,8 +1992,19 @@ async function deletePlaylist() {
   try { await L.del('playlists', p.id); } catch (e) { return playerMsg('The playlist was not deleted: ' + e.message + '.'); }
   ui.playlists = ui.playlists.filter((x) => x.id !== p.id); renderPlaylists(); playerMsg('Deleted playlist “' + p.name + '”. The music stays in the library.');
 }
-function showTab(t) {
-  ui.tab = t;
+/* Last tab and last station, so the player reopens where it was left. Nothing starts by itself. */
+const LAST_KEY = 'riku.last.v1';
+function saveLast() { try { localStorage.setItem(LAST_KEY, JSON.stringify({ v: 1, tab: ui.tab, mode: state.mode, station: radio.original || null })); } catch (e) {} }
+function restoreLast() {
+  try {
+    const s = JSON.parse(localStorage.getItem(LAST_KEY) || 'null'); if (!s || s.v !== 1) return;
+    const st = s.station && cleanStations([s.station])[0];
+    if (st) { radio.station = radio.original = st; if (s.mode === 'radio') { state.mode = 'radio'; renderTransport(); } }
+    if (['queue', 'lib', 'radio', 'pod'].includes(s.tab) && s.tab !== ui.tab) showTab(s.tab, true);
+  } catch (e) {}
+}
+function showTab(t, restoring) {
+  ui.tab = t; if (!restoring) saveLast();
   for (const [k, pane, tab] of [['queue', 'paneQueue', 'tabQueue'], ['lib', 'paneLib', 'tabLib'], ['radio', 'paneRadio', 'tabRadio'], ['pod', 'panePod', 'tabPod']]) { $(pane).hidden = t !== k; $(tab).setAttribute('aria-selected', String(t === k)); }
   if (t === 'lib') { renderLibrary(); renderStorage(); }
   if (t === 'radio') renderRadio();
@@ -1975,9 +2022,12 @@ function stationMeta(st) { return [st.country, (st.tags || '').split(',').slice(
 function loadFavs() {
   try {
     const s = JSON.parse(localStorage.getItem(FAV_KEY) || 'null');
-    if (s && s.v === 1 && Array.isArray(s.favs)) rui.favs = s.favs.filter((f) => f && typeof f.name === 'string' && typeof f.url === 'string' && RAD.checkUrl(f.url, true).ok)
-      .map((f) => ({ id: String(f.id || f.url).slice(0, 2100), name: f.name.slice(0, 120), url: f.url, country: String(f.country || '').slice(0, 2), tags: String(f.tags || '').slice(0, 200), language: '', codec: String(f.codec || '').slice(0, 20), bitrate: Number.isFinite(f.bitrate) ? f.bitrate : NaN, hls: !!f.hls, source: f.source === 'custom' ? 'custom' : 'directory' }));
+    if (s && s.v === 1 && Array.isArray(s.favs)) rui.favs = cleanStations(s.favs);
   } catch (e) {}
+}
+function cleanStations(list) {
+  return list.filter((f) => f && typeof f.name === 'string' && typeof f.url === 'string' && RAD.checkUrl(f.url, true).ok)
+      .map((f) => ({ id: String(f.id || f.url).slice(0, 2100), name: f.name.slice(0, 120), url: f.url, country: String(f.country || '').slice(0, 2), tags: String(f.tags || '').slice(0, 200), language: '', codec: String(f.codec || '').slice(0, 20), bitrate: Number.isFinite(f.bitrate) ? f.bitrate : NaN, hls: !!f.hls, source: f.source === 'custom' ? 'custom' : 'directory' }));
 }
 function saveFavs() { askPersist(); try { localStorage.setItem(FAV_KEY, JSON.stringify({ v: 1, favs: rui.favs })); } catch (e) { $('cMsg').textContent = 'Favourites could not be saved in this browser; they last until the page is closed.'; } }
 async function fetchJson(url, signal) {
@@ -2042,7 +2092,7 @@ function moveFav(i, dir) {
   announce(a[j].name + ' is now number ' + (j + 1) + ' of ' + a.length + '.');
 }
 function stationRow(st, favIndex) {
-  const li = document.createElement('li'); if (radio.original && radio.original.url === st.url && state.mode === 'radio') li.className = 'current';
+  const li = document.createElement('li'); li.dataset.url = st.url; if (radio.original && radio.original.url === st.url && state.mode === 'radio') li.className = 'current';
   const b = document.createElement('button'); b.type = 'button'; b.className = 'tname'; b.textContent = st.name; b.setAttribute('aria-label', 'Play station ' + st.name);
   const sm = document.createElement('small'); sm.textContent = stationMeta(st) + (st.source === 'custom' ? ' · added by you' : ''); b.append(sm);
   b.addEventListener('click', () => startRadio(st));
@@ -2060,6 +2110,8 @@ function renderRadio() {
   rui.favs.forEach((st, i) => ol.append(stationRow(st, i)));
   renderStations(); renderRadioStatus(); renderCar();
 }
+/* Only moves the highlight. Rebuilding the lists on every connection change would swallow a tap made at that moment. */
+function markStations() { for (const li of document.querySelectorAll('#favList li[data-url], #stationList li[data-url]')) li.classList.toggle('current', state.mode === 'radio' && !!radio.original && radio.original.url === li.dataset.url); }
 function renderRadioStatus() {
   const st = radio.original || radio.station, t = $('radioStatus');
   const text = !st || radio.state === 'stopped' ? 'No station playing.' : radio.msg;
@@ -2069,11 +2121,11 @@ function renderRadioStatus() {
 }
 function startRadio(st) {
   if (rui.blocked) { $('radioStatus').textContent = BLOCKED_TEXT; return; }
-  podStop(); state.mode = 'radio'; state.intent = 'stop'; loadToken++; el.pause();
+  podStop(); state.mode = 'radio'; state.intent = 'stop'; state.interrupted = false; loadToken++; el.pause();
   ensureCtx(); if (E.ctx && E.ctx.state !== 'running') E.ctx.resume().catch(() => {});
   radio.play(st);
   if (st.source === 'directory' && rui.good) radioApi('/json/url/' + encodeURIComponent(st.id)).catch(() => {});   // the directory's play counter
-  renderAll(); if (ui.tab === 'radio') renderRadio();
+  saveLast(); renderAll(); renderRadioStatus();
 }
 function addCustom() {
   const v = RAD.checkUrl($('cUrl').value, location.protocol !== 'https:');
@@ -2089,10 +2141,10 @@ function initRadio() {
   radio = new RAD.Session({
     createAudio: () => new Audio(),
     eqAvailable: () => !!E.ctx && !E.fatal,
-    attachEq: (a) => { const n = E.ctx.createMediaElementSource(a); n.connect(E.eqIn); return () => { try { n.disconnect(); } catch (e) {} }; },
-    prepareDirect: (a) => { try { a.volume = state.muted ? 0 : state.volume * state.volume; } catch (e) {} },
+    attachEq: attachEngine,
+    prepareDirect: directVolume,
     findAlternatives: (st) => RAD.alternatives((p) => radioApi(p), st, { canHls: canHls }),
-    onChange: (s) => { renderTransport(); renderRadioStatus(); if (s.state !== lastState) { lastState = s.state; if (s.state === 'failed' || s.state === 'recovering' || (s.state === 'playing' && s.direct)) announce(s.msg); if (ui.tab === 'radio') renderRadio(); } },
+    onChange: (s) => { renderTransport(); renderRadioStatus(); if (s.state !== lastState) { lastState = s.state; if (s.state === 'failed' || s.state === 'recovering' || (s.state === 'playing' && s.direct)) announce(s.msg); if (s.state === 'playing' && !s.direct) wakeEngine(); } },
   });
   $('tabRadio').addEventListener('click', () => showTab('radio'));
   $('rForm').addEventListener('submit', (e) => { e.preventDefault(); rui.target = 50; radioSearch(); });
@@ -2107,10 +2159,11 @@ function initRadio() {
 
 /* ---------- podcasts ---------- */
 const POD = window.RikuPod, POD_KEY = 'riku.podcasts.v1', POD_RATES = [1, 1.25, 1.5];
-const pod = { a: null, detach: null, ep: null, show: null, direct: false, eqFail: '', state: 'stopped', msg: '', gen: 0, noEq: new Set(), lastSave: 0,
+const pod = { a: null, detach: null, ep: null, show: null, direct: false, eqFail: '', state: 'stopped', msg: '', gen: 0, noEq: new Map(), eqOk: new Set(), tryDirect: new Set(), lastSave: 0,
+  heard: false, lostAt: 0, tries: 0, resumeAt: 0, timer: 0, spare: null, evs: [], byUser: false, interrupted: false, stallMs: 20000, keepMs: 600000, waits: [1000, 3000, 6000, 10000],
   store: 'FI', topic: '', autoLoaded: false, subs: [], pos: {}, played: {}, rate: 1, view: 'home', open: null, episodes: [], results: [], token: 0, searchToken: 0 };
 const upgradeHttp = location.protocol === 'https:';
-function podActive() { return pod.state === 'playing' || pod.state === 'buffering' || pod.state === 'loading'; }
+function podActive() { return pod.state === 'playing' || pod.state === 'buffering' || pod.state === 'loading' || pod.state === 'recovering'; }
 function podLoad() {
   try {
     const s = JSON.parse(localStorage.getItem(POD_KEY) || 'null'); if (!s || s.v !== 1) return;
@@ -2219,53 +2272,80 @@ function podSavePos(force) {
 }
 function podRelease() {
   if (pod.a) podSavePos(true);
-  pod.gen++;
+  pod.gen++; clearTimeout(pod.timer); pod.interrupted = false;
+  for (const [a, ev, h] of pod.evs) a.removeEventListener(ev, h); pod.evs = [];
   if (pod.detach) { try { pod.detach(); } catch (e) {} pod.detach = null; }
   if (pod.a) { const a = pod.a; pod.a = null; try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) {} }
 }
-function podStop() { if (!pod.a && pod.state === 'stopped') return; podRelease(); pod.state = 'stopped'; }
-function podSet(st, msg) { pod.state = st; if (msg !== undefined) pod.msg = msg; renderTransport(); renderPodStatus(); if (ui.tab === 'pod' && pod.view === 'show') renderEpisodes(); }
+function podStop() { if (!pod.a && pod.state === 'stopped') return; podRelease(); pod.resumeAt = 0; pod.state = 'stopped'; }
+function podSet(st, msg) { pod.state = st; if (msg !== undefined) pod.msg = msg; renderTransport(); renderPodStatus(); if (ui.tab === 'pod' && pod.view === 'show') { if (st === 'paused' || st === 'stopped') renderEpisodes(); else markEpisodes(); } }
+function markEpisodes() { for (const li of document.querySelectorAll('#podEpisodes li[data-ep]')) li.classList.toggle('current', state.mode === 'podcast' && !!pod.ep && pod.ep.id === li.dataset.ep); }
 function hostOf(u) { try { return new URL(u).host; } catch (e) { return ''; } }
 function playEpisode(ep, show) {
-  radio.stop(); loadToken++; el.pause(); state.intent = 'stop'; state.mode = 'podcast';
+  radio.stop(); loadToken++; el.pause(); state.intent = 'stop'; state.interrupted = false; state.mode = 'podcast'; saveLast();
   ensureCtx(); if (E.ctx && E.ctx.state !== 'running') E.ctx.resume().catch(() => {});
-  podRelease(); pod.ep = ep; pod.show = show;
-  podConnect(pod.played[ep.id] ? 0 : pod.pos[ep.id] || 0);
+  podRelease(); pod.ep = ep; pod.show = show; pod.resumeAt = 0;
+  podBegin(pod.played[ep.id] ? 0 : pod.pos[ep.id] || 0);
 }
+/* Started by the user: forget what the previous connection learned about this attempt. */
+function podBegin(at) { pod.heard = false; pod.lostAt = 0; pod.tries = 0; pod.spare = null; pod.tryDirect.clear(); podConnect(at); }
 function podConnect(startAt) {
   podRelease();
-  const ep = pod.ep, host = hostOf(ep.url), useEq = !!E.ctx && !E.fatal && !pod.noEq.has(host), gen = pod.gen;
-  pod.direct = !useEq; if (useEq) pod.eqFail = '';
-  const a = new Audio(); pod.a = a; a.preload = 'auto';
+  const ep = pod.ep, host = hostOf(ep.url), useEq = !!E.ctx && !E.fatal && !pod.noEq.has(host) && !pod.tryDirect.has(host), gen = pod.gen;
+  pod.direct = !useEq; if (useEq) pod.eqFail = ''; else if (pod.noEq.has(host)) pod.eqFail = pod.noEq.get(host);
+  pod.byUser = false;
+  const a = pod.spare && pod.spare.eq === useEq ? pod.spare.a : new Audio(); pod.a = a; pod.spare = { a: a, eq: useEq }; a.preload = 'auto';   // reconnecting reuses the element the user started
   if (useEq) {
     a.crossOrigin = 'anonymous';
-    try { const n = E.ctx.createMediaElementSource(a); n.connect(E.eqIn); pod.detach = () => { try { n.disconnect(); } catch (e) {} }; }
-    catch (e) { pod.noEq.add(host); pod.eqFail = 'the audio engine refused this episode'; pod.a = null; return podConnect(startAt); }
-  } else { try { a.volume = state.muted ? 0 : state.volume * state.volume; } catch (e) {} }
+    try { pod.detach = attachEngine(a); }
+    catch (e) { pod.noEq.set(host, 'the audio engine refused this episode'); pod.a = null; return podConnect(startAt); }
+  } else directVolume(a);
   let heard = false, seeked = !(startAt > 0);
-  const on = (ev, fn) => a.addEventListener(ev, () => { if (gen === pod.gen) fn(); });
+  const on = (ev, fn) => { const h = () => { if (gen === pod.gen) fn(); }; a.addEventListener(ev, h); pod.evs.push([a, ev, h]); };
+  const stall = () => { clearTimeout(pod.timer); pod.timer = setTimeout(() => { if (gen === pod.gen && !a.paused) podLost(a.currentTime || startAt); }, pod.stallMs); };
   on('loadedmetadata', () => { if (!seeked) { seeked = true; try { if (!Number.isFinite(a.duration) || startAt < a.duration - 5) a.currentTime = startAt; } catch (e) {} } a.playbackRate = pod.rate; renderTime(); });
-  on('playing', () => { heard = true; podSet('playing', pod.direct ? 'Playing directly. EQ is bypassed for this podcast.' : 'Playing through the EQ engine.'); });
-  on('waiting', () => { if (pod.state === 'playing') podSet('buffering', 'Buffering…'); });
-  on('pause', () => { if (!a.ended && pod.state !== 'stopped') { podSavePos(true); podSet('paused', 'Paused. Play continues from here.'); } });
-  on('timeupdate', () => { podSavePos(false); renderTime(); updateMediaSession(); });
+  on('playing', () => {
+    heard = pod.heard = true; pod.byUser = pod.interrupted = false; clearTimeout(pod.timer);
+    if (useEq) { pod.eqOk.add(ep.url); wakeEngine(); } else if (pod.tryDirect.has(host)) pod.noEq.set(host, pod.eqFail);   // direct works where the EQ connection did not
+    podSet('playing', pod.direct ? 'Playing directly. EQ is bypassed for this podcast.' : 'Playing through the EQ engine.');
+  });
+  on('waiting', () => { if (pod.state === 'playing') { podSet('buffering', 'Buffering…'); stall(); } });
+  on('pause', () => { if (!a.ended && a.paused && pod.state !== 'stopped') { clearTimeout(pod.timer); pod.interrupted = !pod.byUser; podSavePos(true); podSet('paused', 'Paused. Play continues from here.'); } });
+  on('timeupdate', () => { if (pod.lostAt && a.currentTime > startAt + 10) { pod.lostAt = 0; pod.tries = 0; } podSavePos(false); renderTime(); updateMediaSession(); });
   on('ended', () => { pod.played[ep.id] = 1; delete pod.pos[ep.id]; podSave(); podRelease(); podSet('stopped', 'Finished: ' + ep.title + '.'); });
   on('error', () => {
     const at = a.currentTime || startAt;
-    if (useEq && !heard) { pod.noEq.add(host); pod.eqFail = 'this podcast\'s host does not allow audio processing by web pages'; podConnect(at); return; }
-    podRelease(); podSet('failed', 'Could not play this episode. The browser does not say why: the host may be unavailable, use a format this browser cannot play, or block web players.');
+    if (pod.state === 'paused') { podRelease(); pod.resumeAt = at; podSet('paused', 'Paused. Play continues from here.'); return; }
+    if (useEq && !heard && !pod.eqOk.has(ep.url)) { pod.tryDirect.add(host); pod.eqFail = 'this podcast\'s host does not allow audio processing by web pages'; podConnect(at); return; }
+    if (pod.heard) { podLost(at); return; }
+    podFailed();
   });
   a.defaultPlaybackRate = pod.rate; a.playbackRate = pod.rate;
   a.src = ep.url;
-  podSet('loading', 'Loading “' + ep.title + '”…');
+  if (pod.heard) { podSet('recovering', 'Connection lost. Reconnecting…'); stall(); } else podSet('loading', 'Loading “' + ep.title + '”…');
   const pr = a.play();
-  if (pr && pr.catch) pr.catch((e) => { if (gen !== pod.gen) return; if (e && e.name === 'NotAllowedError') podSet('paused', 'The browser blocked playback until you press Play yourself.'); });
+  if (pr && pr.catch) pr.catch((e) => { if (gen !== pod.gen) return; if (e && e.name === 'NotAllowedError') { clearTimeout(pod.timer); podSet('paused', 'The browser blocked playback until you press Play yourself.'); } });
+}
+function podFailed() { podRelease(); podSet('failed', navigator.onLine === false ? 'Could not play this episode: this device is offline.' : 'Could not play this episode. The browser does not say why: the host may be unavailable, use a format this browser cannot play, or block web players.'); }
+/* The episode was playing and the connection went away: keep trying from the same place, for up to ten minutes. */
+function podLost(at) {
+  if (!pod.lostAt) pod.lostAt = Date.now();
+  podRelease(); pod.resumeAt = at;
+  if (Date.now() - pod.lostAt >= pod.keepMs) { podSet('failed', 'The connection was lost and did not come back. Press Play to continue from where you were.'); return; }
+  const g = pod.gen, wait = pod.waits[Math.min(pod.tries, pod.waits.length - 1)]; pod.tries++;
+  podSet('recovering', 'Connection lost. Trying again…');
+  pod.timer = setTimeout(() => { if (g === pod.gen) podConnect(at); }, wait);
+}
+function podNudge() { if (pod.state === 'recovering' && !pod.a) podConnect(pod.resumeAt); }   // the device is online again
+function podPause() {
+  if (pod.a) { pod.byUser = true; if (!pod.a.paused) { pod.a.pause(); return; } }
+  if (podActive()) { podRelease(); podSet('paused', 'Paused. Play continues from here.'); }
 }
 function podResume() {
   if (!pod.ep) { playerMsg('Choose an episode in the Podcasts tab.'); return; }
   state.mode = 'podcast'; ensureCtx(); if (E.ctx && E.ctx.state !== 'running') E.ctx.resume().catch(() => {});
   if (pod.a && pod.state === 'paused') { const pr = pod.a.play(); if (pr && pr.catch) pr.catch(() => {}); return; }
-  podConnect(pod.played[pod.ep.id] ? 0 : pod.pos[pod.ep.id] || 0);
+  podBegin(pod.played[pod.ep.id] ? 0 : pod.resumeAt || pod.pos[pod.ep.id] || 0);
 }
 function podSkip(sec) {
   const a = pod.a; if (!a) return;
@@ -2294,7 +2374,7 @@ function renderPodResults() { const ol = $('podResults'); ol.textContent = ''; f
 function renderEpisodes() {
   const ol = $('podEpisodes'); ol.textContent = '';
   for (const ep of pod.episodes) {
-    const li = document.createElement('li'), cur = state.mode === 'podcast' && pod.ep && pod.ep.id === ep.id; if (cur) li.className = 'current';
+    const li = document.createElement('li'), cur = state.mode === 'podcast' && pod.ep && pod.ep.id === ep.id; li.dataset.ep = ep.id; if (cur) li.className = 'current';
     const played = !!pod.played[ep.id], pos = pod.pos[ep.id];
     const b = document.createElement('button'); b.type = 'button'; b.className = 'tname'; b.textContent = ep.title; b.setAttribute('aria-label', 'Play ' + ep.title + (played ? ', played' : ''));
     const left = !played && pos && Number.isFinite(ep.dur) ? fmtMin(ep.dur - pos) + ' left' : '';
@@ -2486,7 +2566,7 @@ function renderTransport() {
   const tm = t && meta(t.trackId);
   $('lcdTitle').textContent = t ? label(tm) : 'No track loaded. Open files or load the demo.'; $('lcdSub').textContent = t ? sub(tm) : '';
   if (isPod) {
-    $('lcdState').textContent = 'PODCAST · ' + ({ loading: 'LOADING', playing: 'PLAYING', buffering: 'BUFFERING', paused: 'PAUSED', stopped: 'STOPPED', failed: 'CANNOT PLAY' }[pod.state] || pod.state.toUpperCase());
+    $('lcdState').textContent = 'PODCAST · ' + ({ loading: 'LOADING', playing: 'PLAYING', buffering: 'BUFFERING', recovering: 'RECONNECTING', paused: 'PAUSED', stopped: 'STOPPED', failed: 'CANNOT PLAY' }[pod.state] || pod.state.toUpperCase());
     $('lcdTitle').textContent = pod.ep.title; $('lcdSub').textContent = pod.show ? pod.show.name : '';
     const img = $('cover'); if (pod.show && pod.show.artwork) { if (img.getAttribute('src') !== pod.show.artwork) { img.onerror = () => { img.hidden = true; }; img.src = pod.show.artwork; } img.hidden = false; } else img.hidden = true;
   }
@@ -2500,10 +2580,12 @@ function renderTransport() {
   $('repBtn').textContent = rl; $('repBtn').setAttribute('aria-label', rl.replace(' ', ': ')); $('repBtn').setAttribute('aria-pressed', String(state.repeat !== 'off'));
   $('muteBtn').setAttribute('aria-pressed', String(state.muted));
   $('vol').value = String(Math.round(state.volume * 100)); $('volPct').textContent = Math.round(state.volume * 100) + '%';
+  if (ui.tab === 'radio') markStations();
   renderTime(); renderStatus(); updateMediaSession(); renderCar();
 }
 function renderStatus() {
   const r = routing(), chip = $('routeChip'), txt = $('routeText');
+  kickSpectrum();
   chip.textContent = r.chip; chip.className = 'chip ' + r.cls;
   $('radioRetryEq').hidden = !(state.mode === 'radio' && radio.direct && radio.station && radio.eqFailReason && radio.state !== 'stopped');
   $('lampEq').className = 'lamp' + (r.code === 'configured' || r.code === 'measured' ? ' green' : r.code === 'error' ? ' red' : r.code === 'direct' || r.code === 'suspended' ? ' amber' : '');
@@ -2616,13 +2698,17 @@ function drawGraph() {
   if (E.lastMeasure) { g.fillStyle = E.lastMeasure.ok ? '#7fe3a8' : '#ffbe5c'; for (const b of E.lastMeasure.bands) { g.beginPath(); g.arc(X(b.fc), Y(b.measured), 3, 0, 7); g.fill(); } }
 }
 let specBuf = null, timeBuf = null, clipUntil = 0, lastSpec = 0;
+/* The display is redrawn only while sound is playing and it can be seen; otherwise one resting frame is drawn and the loop ends. */
+let specRaf = 0;
+function kickSpectrum() { if (!specRaf) specRaf = requestAnimationFrame(drawSpectrum); }
 function drawSpectrum(ts) {
-  requestAnimationFrame(drawSpectrum);
-  if (reduceMotion && ts - lastSpec < 400) return; lastSpec = ts;
+  specRaf = 0;
+  const live = !!E.ctx && E.ctx.state === 'running' && audible() && !car.open;
+  if (live) kickSpectrum(); else clipUntil = 0;
+  if (live && reduceMotion && ts - lastSpec < 400) return; lastSpec = ts;
   const cv = $('spectrum'); if (!cv.clientWidth) return;
   const { g, w, h } = sizeCanvas(cv), bars = 40, bw = w / bars;
   g.clearRect(0, 0, w, h);
-  const live = E.ctx && E.ctx.state === 'running' && audible();
   if (live) {
     if (!specBuf) { specBuf = new Uint8Array(E.ana.frequencyBinCount); timeBuf = new Float32Array(E.ana.fftSize); }
     E.ana.getByteFrequencyData(specBuf);
@@ -2644,7 +2730,7 @@ function drawSpectrum(ts) {
 $('openBtn').addEventListener('click', () => $('fileInput').click());
 $('fileInput').addEventListener('change', (e) => { const f = [...e.target.files]; e.target.value = ''; importFiles(f); });
 $('demoBtn').addEventListener('click', loadDemo);
-$('playBtn').addEventListener('click', toggle);
+$('playBtn').addEventListener('click', () => { if (!tapWokeEngine()) toggle(); });
 $('stopBtn').addEventListener('click', stop);
 $('nextBtn').addEventListener('click', () => next(false));
 $('prevBtn').addEventListener('click', prev);
@@ -2691,7 +2777,7 @@ $('measureBtn').addEventListener('click', measureLive);
 $('selfTestBtn').addEventListener('click', selfTest);
 $('eqDetails').addEventListener('toggle', () => { drawGraph(); saveSettings(); });
 $('soundFold').addEventListener('toggle', () => { if (soundFoldSync) return; soundOpenPref = $('soundFold').open; saveSettings(); if (soundOpenPref) drawGraph(); });
-window.addEventListener('resize', drawGraph);
+window.addEventListener('resize', () => { drawGraph(); kickSpectrum(); });
 const drop = $('drop');
 for (const ev of ['dragenter', 'dragover']) document.addEventListener(ev, (e) => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) { e.preventDefault(); drop.classList.add('over'); } });
 for (const ev of ['dragleave', 'drop']) document.addEventListener(ev, (e) => { if (ev === 'drop' && e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); importFiles([...e.dataTransfer.files]); } if (ev === 'drop' || e.relatedTarget === null) drop.classList.remove('over'); });
@@ -2753,7 +2839,7 @@ function carIsRadio() { return car.src === 'radio'; }
 function carIsPod() { return car.src === 'podcast'; }
 function carStateText() {
   if (state.mode === 'podcast' && pod.ep) {
-    const t = { loading: 'Loading…', playing: 'Playing', buffering: 'Buffering…', paused: 'Paused', stopped: 'Stopped', failed: 'Could not play · press Play to try again' }[pod.state] || '';
+    const t = { loading: 'Loading…', playing: 'Playing', buffering: 'Buffering…', recovering: 'Reconnecting…', paused: 'Paused', stopped: 'Stopped', failed: 'Could not play · press Play to try again' }[pod.state] || '';
     return 'Podcast · ' + t + (pod.direct && podActive() ? ' · without EQ' : '');
   }
   if (state.mode === 'radio' && radio.station) {
@@ -2767,7 +2853,18 @@ function carTile(text, sub, active, onTap) {
   const b = document.createElement('button'); b.type = 'button'; b.className = 'car-tile'; b.setAttribute('aria-pressed', String(!!active));
   const t = document.createElement('span'); t.className = 'car-tile-name'; t.textContent = text; b.append(t);
   if (sub) { const s2 = document.createElement('span'); s2.className = 'car-tile-sub'; s2.textContent = sub; b.append(s2); }
-  b.addEventListener('click', onTap); return b;
+  b._tap = onTap; b.addEventListener('click', () => b._tap()); return b;
+}
+/* Same tiles as before: update them in place. A tile replaced while a finger is on it would lose the tap. */
+function carShowTiles(box, fresh) {
+  const old = [...box.children], cls = (n, c) => n.querySelector('.' + c);
+  const same = old.length === fresh.length && old.every((o, i) => o.className === fresh[i].className && (!o._tap || (cls(o, 'car-tile-name').textContent === cls(fresh[i], 'car-tile-name').textContent && !cls(o, 'car-tile-sub') === !cls(fresh[i], 'car-tile-sub'))));
+  if (!same) { box.replaceChildren(...fresh); return; }
+  old.forEach((o, i) => {
+    const n = fresh[i]; if (!o._tap) { if (o.textContent !== n.textContent) o.textContent = n.textContent; return; }
+    o._tap = n._tap; const p = n.getAttribute('aria-pressed'); if (o.getAttribute('aria-pressed') !== p) o.setAttribute('aria-pressed', p);
+    const a = cls(o, 'car-tile-sub'), b = cls(n, 'car-tile-sub'); if (a && a.textContent !== b.textContent) a.textContent = b.textContent;
+  });
 }
 function renderCar() {
   if (!car.open) return;
@@ -2783,8 +2880,8 @@ function renderCar() {
   if (isPodNow) { $('carPrev').setAttribute('aria-label', 'Back 15 seconds'); $('carNext').setAttribute('aria-label', 'Forward 30 seconds'); }
   else { $('carPrev').setAttribute('aria-label', 'Previous ' + stepWord); $('carNext').setAttribute('aria-label', 'Next ' + stepWord); }
   $('carSrcRadio').setAttribute('aria-pressed', String(carIsRadio())); $('carSrcMusic').setAttribute('aria-pressed', String(car.src === 'music')); $('carSrcPod').setAttribute('aria-pressed', String(carIsPod()));
-  const box = $('carTiles'), keep = document.activeElement && box.contains(document.activeElement) ? [...box.children].indexOf(document.activeElement) : -1;
-  box.textContent = '';
+  const tiles = $('carTiles'), keep = document.activeElement && tiles.contains(document.activeElement) ? [...tiles.children].indexOf(document.activeElement) : -1;
+  const box = document.createDocumentFragment();
   if (carIsRadio()) {
     rui.favs.forEach((st) => box.append(carTile(st.name, '', isRadioNow && radio.original && radio.original.url === st.url, () => startRadio(st))));
     if (!rui.favs.length) box.append(carEmpty('No favourite stations yet. Add them in the Radio tab while parked.'));
@@ -2808,7 +2905,8 @@ function renderCar() {
     }
     if (!qIds.length && !ui.playlists.length) box.append(carEmpty('No music queued and no saved playlists. Set them up while parked.'));
   }
-  if (keep >= 0 && box.children[keep]) box.children[keep].focus();
+  carShowTiles(tiles, [...box.children]);
+  if (keep >= 0 && tiles.children[keep] && document.activeElement !== tiles.children[keep]) tiles.children[keep].focus();
 }
 function carEmpty(t) { const p2 = document.createElement('p'); p2.className = 'car-empty'; p2.textContent = t; return p2; }
 async function carWake() {
@@ -2826,6 +2924,7 @@ function openCar() {
 function closeCar() {
   car.open = false; document.body.classList.remove('car-open'); $('car').hidden = true;
   if (car.wake) { car.wake.release().catch(() => {}); car.wake = null; }
+  kickSpectrum();
   const f = car.lastFocus && document.contains(car.lastFocus) ? car.lastFocus : $('carBtn'); f.focus();
 }
 /* Car podcast tiles: continue the episode in progress, otherwise the newest one not yet played. */
@@ -2859,7 +2958,7 @@ function initCar() {
   $('carSrcRadio').addEventListener('click', () => { car.src = 'radio'; renderCar(); });
   $('carSrcMusic').addEventListener('click', () => { car.src = 'music'; renderCar(); });
   $('carSrcPod').addEventListener('click', () => { car.src = 'podcast'; renderCar(); });
-  $('carPlay').addEventListener('click', carToggle);
+  $('carPlay').addEventListener('click', () => { if (!tapWokeEngine()) carToggle(); });
   $('carPrev').addEventListener('click', () => carStep(-1));
   $('carNext').addEventListener('click', () => carStep(1));
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') carWake(); });
@@ -2876,7 +2975,7 @@ function initCar() {
 function setCompact(on) {
   document.body.classList.toggle('compact', on);
   $('compactBtn').setAttribute('aria-pressed', String(on)); $('compactBtn').textContent = on ? 'Full view' : 'Compact';
-  saveSettings(); if (!on) drawGraph();
+  saveSettings(); if (!on) drawGraph(); kickSpectrum();
 }
 function setFinish(f) {
   document.body.dataset.finish = f;
@@ -3000,20 +3099,29 @@ function initProfiles() {
 }
 
 /* ---------- installable app: version, offline support, update notice ---------- */
-const RIKU_VERSION = '2026.11.30-0741';
+const RIKU_VERSION = '2026.12.21-2330';
 /* ---------- after an interruption (a phone call, Siri, another app): any tap brings the sound back ----------
    The iPhone can leave the audio engine suspended and the player paused after a call. A tap anywhere resumes both,
    but only for a source that was playing; nothing starts that the user had stopped. */
 function somethingWanted() {
-  if (state.mode === 'radio') return !!radio.station && radio.active();
-  if (state.mode === 'podcast') return !!pod.a && (podActive() || pod.state === 'playing');
-  return state.intent === 'play' && !!current();
+  if (state.mode === 'radio') return !!radio.station && (radio.active() || radio.interrupted);
+  if (state.mode === 'podcast') return !!pod.ep && (podActive() || pod.interrupted);
+  return (state.intent === 'play' || state.interrupted) && !!current();
 }
-function resumeAfterInterruption() {
-  if (!E.ctx || !somethingWanted()) return;
-  if (E.ctx.state !== 'running') E.ctx.resume().catch(() => {});
+function wakeEngine() { if (E.ctx && E.ctx.state !== 'running') E.ctx.resume().catch(() => {}); }
+let engineTap = 0;
+/* The Play button showed "Pause" but the engine was asleep, so there was no sound: that tap means "give me the sound back", not "pause". */
+function tapWokeEngine() { const yes = Date.now() - engineTap < 1500; engineTap = 0; return yes; }
+function resumeAfterInterruption(ev) {
+  if (!somethingWanted()) return;
+  const t = ev && ev.target && ev.target.closest ? ev.target : null, direct = state.mode === 'radio' ? radio.direct : state.mode === 'podcast' ? pod.direct : false;
   const m = state.mode === 'radio' ? radio.a : state.mode === 'podcast' ? pod.a : el;
-  if (m && m.paused && !(m === el && state.loading)) { const pr = m.play(); if (pr && pr.catch) pr.catch(() => {}); }
+  if (E.ctx && E.ctx.state !== 'running') { if (!direct && m && !m.paused && ev.type === 'pointerdown' && t && t.closest('#playBtn, #carPlay')) engineTap = Date.now(); wakeEngine(); }
+  // Buttons and keys do their own job. Restarting here as well would make the Play button pause again.
+  if (!ev || ev.type !== 'pointerdown' || (t && t.closest('button, a, input, select, textarea, summary, label, dialog'))) return;
+  if (!m || !m.paused || (m === el && state.loading)) return;
+  if (state.mode === 'radio') { if (radio.interrupted) startRadio(radio.original); return; }   // live: reconnect rather than play an old buffer
+  const pr = m.play(); if (pr && pr.catch) pr.catch(() => {});
 }
 
 /* ---------- silence watchdog for radio ----------
@@ -3037,6 +3145,8 @@ function silenceTick() {
 function initApp() {
   setInterval(silenceTick, 500);
   for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, resumeAfterInterruption, true);
+  window.addEventListener('online', () => { radio.nudge(); podNudge(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && somethingWanted()) wakeEngine(); });
   const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
   $('versionLine').textContent = 'RIKU Player · version ' + RIKU_VERSION + (standalone ? ' · installed' : '');
   $('updateReload').addEventListener('click', () => location.reload());
@@ -3055,14 +3165,51 @@ const BK_KEY = 'riku.backup.v1';
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {} }
 function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
-function bkCounts(favs, profs, subs) { return [plural(favs, 'favourite station', 'favourite stations'), plural(profs, 'listening profile', 'listening profiles'), plural(subs, 'followed podcast', 'followed podcasts')].join(', '); }
+function bkCounts(favs, profs, subs, lists) { return [plural(favs, 'favourite station', 'favourite stations'), plural(profs, 'listening profile', 'listening profiles'), plural(subs, 'followed podcast', 'followed podcasts'), plural(lists, 'playlist', 'playlists')].join(', '); }
+/* Track ids differ between devices, so a playlist in a backup lists its tracks by file and by title. */
+function bkTrack(m) { return { file: m.fileName || '', size: m.size || 0, title: m.title || '', artist: m.artist || '' }; }
+function bkFinder() {
+  const byFile = new Map(), byTitle = new Map(), key = (t, a) => String(t).toLowerCase() + '|' + String(a || '').toLowerCase();
+  for (const m of lib.values()) if (!m.demo && !m.mem) { byFile.set(m.fileName + '|' + m.size, m.id); if (m.title) byTitle.set(key(m.title, m.artist), m.id); }
+  return (t) => (t && typeof t === 'object' ? byFile.get(t.file + '|' + t.size) || (t.title ? byTitle.get(key(t.title, t.artist)) : undefined) : undefined);
+}
+/* Adds playlists that are not here. A playlist restored with tracks missing stays marked, and is completed by restoring again after importing them. */
+async function bkPlaylists(list) {
+  const out = { added: 0, completed: 0, missing: 0 }; if (!libReady || !Array.isArray(list)) return out;
+  const find = bkFinder();
+  for (const x of list.slice(0, 500)) {
+    if (!x || typeof x.name !== 'string' || !x.name.trim() || !Array.isArray(x.tracks)) continue;
+    const name = x.name.trim().slice(0, 60), old = ui.playlists.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    if (old && !old.partial) continue;
+    const ids = x.tracks.map(find), found = ids.filter(Boolean), miss = ids.length - found.length; out.missing += miss;
+    if (!found.length || (old && found.length <= old.trackIds.length)) continue;
+    const p = { id: old ? old.id : newId(), name: name, trackIds: found, savedAt: Date.now() }; if (miss) p.partial = true;
+    try { await L.put('playlists', p); } catch (e) { continue; }
+    ui.playlists = ui.playlists.filter((q) => q.id !== p.id).concat([p]); if (old) out.completed++; else out.added++;
+  }
+  ui.playlists.sort((a, b) => a.name.localeCompare(b.name)); renderPlaylists(); return out;
+}
+/* The sound settings in use when the backup was made: applied if this device still has the untouched default, otherwise kept as a profile. */
+function bkSetup(q, when) {
+  if (!q || typeof q !== 'object') return '';
+  const plain = (e) => !e.text && e.enabled !== false && e.preampMode !== 'manual' && !(Array.isArray(e.tone) && e.tone.some((v) => Number(v)));
+  const cur = eqSnapshot(), k = snapKey(q);
+  if (plain(q) || k === snapKey(cur) || prof.items.some((x) => snapKey(x.eq) === k)) return '';
+  if (q.text && !D.parseAutoEq(q.text).ok) return '';
+  if (plain(cur)) { if (!applyEqSnapshot(q)) return ''; renderPresetSel(); renderFilters(); eqChanged(); return ' Your sound settings were restored too.'; }
+  const name = ('Backup ' + when).slice(0, 40);
+  if (prof.items.length >= PROF_MAX || prof.items.some((x) => x.name.toLowerCase() === name.toLowerCase())) return '';
+  prof.items.push({ id: newId(), name: name, eq: q }); saveProfiles();
+  return ' The sound settings from the backup were added as the profile “' + name + '”; your current sound is unchanged.';
+}
 function bkStatus() {
   let t = 0; try { const s2 = JSON.parse(localStorage.getItem(BK_KEY) || 'null'); t = s2 && Number(s2.at) || 0; } catch (e) {}
   $('bkMsg').textContent = t ? 'Last backup from this device: ' + new Date(t).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + '.' : 'No backup has been made from this device yet.';
 }
 async function bkSave() {
   const data = { app: 'RIKU Player', kind: 'settings-backup', v: 1, created: new Date().toISOString(), version: RIKU_VERSION,
-    radio: { favs: rui.favs }, profiles: { items: prof.items }, podcasts: { store: pod.store, subs: pod.subs, pos: pod.pos, played: pod.played, rate: pod.rate } };
+    radio: { favs: rui.favs }, profiles: { items: prof.items }, setup: eqSnapshot(),
+    playlists: ui.playlists.map((p) => ({ name: p.name, tracks: p.trackIds.map(meta).filter(Boolean).map(bkTrack) })), podcasts: { store: pod.store, subs: pod.subs, pos: pod.pos, played: pod.played, rate: pod.rate } };
   const name = 'RIKU-backup-' + new Date().toISOString().slice(0, 10) + '.json';
   const file = new File([JSON.stringify(data, null, 1)], name, { type: 'application/json' });
   const touch = window.matchMedia && matchMedia('(pointer: coarse)').matches;
@@ -3074,12 +3221,12 @@ async function bkSave() {
   if (!shared) { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
   try { localStorage.setItem(BK_KEY, JSON.stringify({ at: Date.now() })); } catch (e) {}
   askPersist();
-  const t = 'Backup “' + name + '” ' + (shared ? 'handed to the share sheet' : 'saved to your downloads') + ': ' + bkCounts(rui.favs.length, prof.items.length, pod.subs.length) + '. Keep it somewhere safe, such as iCloud Drive.';
+  const t = 'Backup “' + name + '” ' + (shared ? 'handed to the share sheet' : 'saved to your downloads') + ': ' + bkCounts(rui.favs.length, prof.items.length, pod.subs.length, ui.playlists.length) + '. Keep it somewhere safe, such as iCloud Drive.';
   $('bkMsg').textContent = t; announce(t);
 }
 async function bkRestore(file) {
   const msg = $('bkMsg'); if (!file) return;
-  if (file.size > 2e6) { msg.textContent = 'That file is too large to be a RIKU backup. Nothing was changed.'; return; }
+  if (file.size > 2e7) { msg.textContent = 'That file is too large to be a RIKU backup. Nothing was changed.'; return; }
   let b; try { b = JSON.parse(await file.text()); } catch (e) { msg.textContent = 'That file could not be read as a RIKU backup. Nothing was changed.'; return; }
   if (!b || b.app !== 'RIKU Player' || b.kind !== 'settings-backup' || b.v !== 1) { msg.textContent = 'That file is not a RIKU backup. Nothing was changed.'; return; }
   const before = { f: rui.favs.length, p: prof.items.length, s: pod.subs.length };
@@ -3103,10 +3250,14 @@ async function bkRestore(file) {
   try { localStorage.setItem(POD_KEY, JSON.stringify({ v: 1, store: pod.store, subs: subs, pos: Object.assign({}, obj(bp.pos), pod.pos), played: Object.assign({}, obj(bp.played), pod.played), rate: pod.rate })); } catch (e) {}
   podLoad();
   askPersist();
+  const when = Date.parse(b.created) ? new Date(b.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'an unknown date';
+  const profsNow = prof.items.length, setupTxt = bkSetup(b.setup, when);
+  await ready; const pl = await bkPlaylists(b.playlists);
   renderRadio(); renderProfiles(); renderPod(); renderCar();
-  const add = { f: rui.favs.length - before.f, p: prof.items.length - before.p, s: pod.subs.length - before.s };
-  const t = add.f + add.p + add.s === 0 ? 'Everything in this backup is already here. Nothing was changed.'
-    : 'Restored from the backup of ' + (Date.parse(b.created) ? new Date(b.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'an unknown date') + ': added ' + bkCounts(add.f, add.p, add.s) + '. Nothing that was already here was changed.';
+  const add = { f: rui.favs.length - before.f, p: profsNow - before.p, s: pod.subs.length - before.s };
+  const plTxt = (pl.completed ? ' Completed ' + plural(pl.completed, 'playlist', 'playlists') + '.' : '') + (pl.missing ? ' ' + plural(pl.missing, 'playlist track is', 'playlist tracks are') + ' not in this library yet: import the music, then restore this backup again.' : '');
+  const t = add.f + add.p + add.s + pl.added + pl.completed === 0 && !setupTxt ? (plTxt ? 'Nothing was changed.' + plTxt : 'Everything in this backup is already here. Nothing was changed.')
+    : 'Restored from the backup of ' + when + ': added ' + bkCounts(add.f, add.p, add.s, pl.added) + '.' + setupTxt + plTxt + ' Nothing you had saved here was changed.';
   msg.textContent = t; announce(t);
 }
 function initBackup() {
@@ -3134,12 +3285,12 @@ async function startLibrary() {
 
 loadSettings();
 renderPresetSel(); renderFilters(); renderEq(); renderAll(); renderPlaylists();
-requestAnimationFrame(drawSpectrum);
+kickSpectrum();
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawGraph);
 applySoundFold(); initLook(); initCar(); initMediaSession(); initProfiles();
-initRadio(); initPod(); initApp(); initBackup();
+initRadio(); initPod(); initApp(); initBackup(); restoreLast();
 const ready = startLibrary();
-window.__riku = { watch: watch, bkRestore: bkRestore, version: RIKU_VERSION, podBrowse: podBrowse, pod: pod, playEpisode: playEpisode, openShow: openShow, podSkip: podSkip, applySoundFold: applySoundFold, car: car, openCar: openCar, closeCar: closeCar, radioStep: radioStep, TONE: TONE, setCompact: setCompact, setFinish: setFinish, prof: prof, eqSnapshot: eqSnapshot, get radio() { return radio; }, rui: rui, startRadio: startRadio, radioSearch: radioSearch, BUILTIN: BUILTIN, ready: ready, lib: lib, ui: ui, L: L, importFiles: importFiles, isImporting: () => importing, libReady: () => libReady, state: state, E: E, el: el, D: D, play: play, stop: stop, next: next, loadDemo: loadDemo, measureLive: measureLive, selfTest: selfTest, rebuildEq: rebuildEq, routing: routing, headroom: headroom, loadBuiltin: (id) => { loadBuiltin(id); renderPresetSel(); renderFilters(); eqChanged(); }, applyImport: applyImport };
+window.__riku = { bkSave: bkSave, toggle: toggle, podResume: podResume, watch: watch, bkRestore: bkRestore, version: RIKU_VERSION, podBrowse: podBrowse, pod: pod, playEpisode: playEpisode, openShow: openShow, podSkip: podSkip, applySoundFold: applySoundFold, car: car, openCar: openCar, closeCar: closeCar, radioStep: radioStep, TONE: TONE, setCompact: setCompact, setFinish: setFinish, prof: prof, eqSnapshot: eqSnapshot, get radio() { return radio; }, rui: rui, startRadio: startRadio, radioSearch: radioSearch, BUILTIN: BUILTIN, ready: ready, lib: lib, ui: ui, L: L, importFiles: importFiles, isImporting: () => importing, libReady: () => libReady, state: state, E: E, el: el, D: D, play: play, stop: stop, next: next, loadDemo: loadDemo, measureLive: measureLive, selfTest: selfTest, rebuildEq: rebuildEq, routing: routing, headroom: headroom, loadBuiltin: (id) => { loadBuiltin(id); renderPresetSel(); renderFilters(); eqChanged(); }, applyImport: applyImport };
 })();
 </script>
 </body>
