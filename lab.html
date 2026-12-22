@@ -352,8 +352,9 @@ body[data-finish="champagne"] .soundfold > summary { background: linear-gradient
 .lcd :focus-visible, .glass:focus-visible { outline-color: var(--glow); }
 #meters { grid-area: vu; width: 100%; height: 156px; display: none; cursor: pointer; }
 #spectrum { cursor: pointer; }
+.vunote { grid-area: note; margin: 0; font: 500 14px/1.35 var(--font-ui); color: var(--warn); text-align: center; } body:not(.vu) .vunote { display: none; }
 body.vu #meters { display: block; } body.vu #spectrum { display: none; }
-body.vu .lcd { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "state state" "now time" "vu vu" "seek seek"; row-gap: 8px; }
+body.vu .lcd { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "state state" "now time" "vu vu" "note note" "seek seek"; row-gap: 8px; }
 body.vu .lcd-now { border-top: 0; padding-top: 0; }
 body.vu .lcd > .lcd-top:nth-child(2) { align-items: flex-end; align-self: center; }
 body.vu .lcd-time { font-size: 30px; white-space: nowrap; }
@@ -484,6 +485,7 @@ body[data-finish="champagne"] .key[aria-current] { background: linear-gradient(1
       <div class="lcd-now"><img id="cover" alt="" hidden><div><div class="lcd-title" id="lcdTitle">No track loaded. Open files or load the demo.</div><div class="lcd-sub" id="lcdSub"></div></div></div>
       <canvas id="spectrum" aria-hidden="true"></canvas>
       <canvas id="meters" aria-hidden="true"></canvas>
+      <p class="vunote" id="vuNote" hidden>EQ is bypassed here, so the level cannot be measured.</p>
       <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Seek" disabled>
     </div>
 
@@ -1345,7 +1347,7 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
       if (this.detach) { try { this.detach(); } catch (e) {} this.detach = null; }
       if (this.a) { const a = this.a; this.a = null; try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) {} }
     }
-    play(station) { this.release(); this.epoch++; this.station = this.original = station; this.wanted = true; this.retries = 0; this.alts = null; this.heard = false; this.lostAt = 0; this.spare = null; this.tryDirect.clear(); this.connect(); }
+    play(station) { this.blocked = false; this.pooled = null; this.release(); this.epoch++; this.station = this.original = station; this.wanted = true; this.retries = 0; this.alts = null; this.heard = false; this.lostAt = 0; this.spare = null; this.tryDirect.clear(); this.connect(); }
     /* Keep listening, but without the EQ engine: used when the engine gets only silence from this station. */
     fallbackDirect(reason) { if (!this.station || this.direct || !this.wanted) return; this.noEq.set(this.station.url, reason); this.connect(); }
     /* The device is online again: do not wait for the next retry. */
@@ -1360,7 +1362,8 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
       this.direct = !useEq; if (useEq) this.eqFailReason = ''; else if (this.noEq.has(st.url)) this.eqFailReason = this.noEq.get(st.url);
       this.set(this.retries || this.alts || this.heard ? 'recovering' : 'connecting', this.retries > this.o.backoff.length || (this.heard && !this.retries) ? 'Reconnecting to ' + st.name + '…' : this.retries ? 'Reconnecting to ' + st.name + ' (attempt ' + this.retries + ' of ' + this.o.backoff.length + ')…' : 'Connecting to ' + st.name + (useEq ? '…' : ' without EQ…'));
       // Reconnecting reuses the element the user started: a phone may refuse to start a new one without another tap.
-      const a = this.spare && this.spare.eq === useEq ? this.spare.a : this.o.createAudio(); this.a = a; this.spare = { a: a, eq: useEq }; a.preload = 'none';
+      const pooled = this.pooled; this.pooled = null;
+      const a = pooled || (this.spare && this.spare.eq === useEq ? this.spare.a : this.o.createAudio()); this.a = a; this.spare = { a: a, eq: useEq }; a.preload = 'none';
       if (useEq) { a.crossOrigin = 'anonymous'; try { this.detach = this.o.attachEq(a); } catch (e) { this.noEq.set(st.url, 'the audio engine refused the stream'); return this.connect(); } }
       else this.o.prepareDirect(a);
       const on = (ev, fn) => { const h = () => { if (gen === this.gen) fn(); }; a.addEventListener(ev, h); this.evs.push([a, ev, h]); };
@@ -1387,7 +1390,8 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
       let p; try { p = a.play(); } catch (e) { return this.fail('playback could not start'); }
       if (p && p.catch) p.catch((e) => {
         if (gen !== this.gen) return;
-        if (e && e.name === 'NotAllowedError') { this.release(); this.wanted = false; this.set('paused', 'The browser blocked playback until you press Play yourself.'); }
+        if (e && e.name === 'NotAllowedError' && !pooled && this.o.unlocked) { const x = this.o.unlocked(useEq); if (x) { this.pooled = x; this.connect(); return; } }
+        if (e && e.name === 'NotAllowedError') { this.release(); this.blocked = true; this.wanted = false; this.set('paused', 'The browser blocked playback until you press Play yourself.'); }
       });
     }
     fail(reason) {
@@ -1743,6 +1747,10 @@ function applyVolume() {
 }
 /* Direct playback has no volume stage of ours. iPhones ignore an element's volume, so mute (and volume 0) also use its own mute switch. */
 function directVolume(a) { try { a.muted = state.muted || state.volume === 0; a.volume = state.muted ? 0 : state.volume * state.volume; } catch (e) {} }
+const unlockedAudio = {};
+/* Called inside a tap: load() during a tap lifts Safari's restriction on that element for good. */
+function unlockAudio() { for (const k of ['eq', 'direct']) if (!unlockedAudio[k]) { const a = unlockedAudio[k] = new Audio(); if (k === 'eq') a.crossOrigin = 'anonymous'; try { a.load(); } catch (e) {} } document.removeEventListener('click', unlockAudio, true); }
+document.addEventListener('click', unlockAudio, true);
 const srcNodes = new WeakMap();   // an audio element can be given to the engine only once, so its node is kept for reconnections
 function attachEngine(a) { let n = srcNodes.get(a); if (!n) { n = E.ctx.createMediaElementSource(a); srcNodes.set(a, n); } n.connect(E.eqIn); return () => { try { n.disconnect(); } catch (e) {} }; }
 function routing() {
@@ -2248,6 +2256,7 @@ function initRadio() {
     eqAvailable: () => !!E.ctx && !E.fatal,
     attachEq: attachEngine,
     prepareDirect: directVolume,
+    unlocked: (eq) => unlockedAudio[eq ? 'eq' : 'direct'] || null,
     findAlternatives: (st) => RAD.alternatives((p) => radioApi(p), st, { canHls: canHls }),
     onChange: (s) => { renderTransport(); renderRadioStatus(); if (s.state !== lastState) { lastState = s.state; if (s.state === 'failed' || s.state === 'recovering' || (s.state === 'playing' && s.direct)) announce(s.msg); if (s.state === 'playing' && !s.direct) wakeEngine(); } },
   });
@@ -3141,10 +3150,10 @@ function drawFace(w, h, dpr, words) {
 }
 function drawMeters(cv, g, w, h, live, ts) {
   if (!vu.buf) vu.buf = new Float32Array(2048);
-  const dt = Math.min(.1, Math.max(0, (ts - vu.last) / 1000)) || .016; vu.last = ts;
+  const dt = Math.min(reduceMotion ? .5 : .1, Math.max(0, (ts - vu.last) / 1000)) || .016; vu.last = ts;
   vuMove(vu.l, live ? vuTarget(E.vuL) : 0, dt); vuMove(vu.r, live ? vuTarget(E.vuR) : 0, dt);
   if (!live && vu.l.x < .003 && vu.r.x < .003) vu.l.x = vu.r.x = vu.l.v = vu.r.v = 0;
-  const direct = (state.mode === 'radio' && radio.direct && radio.active()) || (state.mode === 'podcast' && pod.direct && podActive()), words = direct ? 'No level' : 'VU';
+  const direct = (state.mode === 'radio' && radio.direct && radio.active()) || (state.mode === 'podcast' && pod.direct && podActive()), words = direct ? 'No level' : 'VU'; $('vuNote').hidden = !direct;
   const dpr = window.devicePixelRatio || 1, key = [w, h, dpr, words, document.fonts ? document.fonts.status : ''].join(); if (vu.key !== key) { vu.key = key; vu.face = drawFace(w, h, dpr, words); }
   g.drawImage(vu.face, 0, 0, w, h);
   const gap = 10, fw = (w - gap) / 2;
@@ -3196,6 +3205,7 @@ function dialSync(redrawn) {
   const here = k >= 0 && Math.floor(k / DIAL_N) === dial.band ? k % DIAL_N : -1, on = here >= 0 && radio.active();
   $('glass').classList.toggle('on', on); $('needle').classList.toggle('off', here < 0);
   if (dial.xs.length) { dialPlace(here >= 0 ? dial.xs[here] : 6); dialMark(here, 'tuned'); } else dialPlace(6);
+  if (dial.xs.length) $('dialHint').textContent = state.mode === 'radio' && radio.state === 'paused' && radio.blocked ? 'Press Play once. After that, sliding is enough.' : 'Slide to tune, or tap a name';
   if (!(dial.want && dial.want === url && radio.state === 'connecting')) { dial.want = ''; tuneMix(1, 0); }
 }
 /* programme level and static level, both 0 to 1 */
@@ -3240,9 +3250,10 @@ function initDial() {
     dialMove(at(e));
   });
   const release = () => { const d = dial.down; if (!d) return; if (dial.drag) dialTune(dial.sel); else { dialBegin(); dialTune(d.name >= 0 ? d.name : dialNearest(d.px)); } };
-  // Phones only allow sound to start from a completed touch, so touch is answered on touchend and the mouse on pointerup.
+  // A tap is answered on click, which phones always accept as permission to start sound; a slide ends in touchend.
   glass.addEventListener('pointerup', (e) => { if (dial.down && e.pointerId === dial.down.id && !dial.down.touch) release(); });
-  glass.addEventListener('touchend', (e) => { if (dial.down && dial.down.touch) { if (e.cancelable) e.preventDefault(); release(); } });
+  glass.addEventListener('touchend', (e) => { if (dial.down && dial.down.touch && dial.drag) { if (e.cancelable) e.preventDefault(); release(); } });
+  glass.addEventListener('click', () => { if (dial.down && dial.down.touch && !dial.drag) release(); });
   const cancel = () => { if (dial.down) { dialEnd(); dialSync(); } };
   glass.addEventListener('pointercancel', cancel); glass.addEventListener('touchcancel', cancel);
   glass.addEventListener('keydown', (e) => {
@@ -3394,7 +3405,7 @@ function initProfiles() {
 }
 
 /* ---------- installable app: version, offline support, update notice ---------- */
-const RIKU_VERSION = '2026.12.22-0930';
+const RIKU_VERSION = '2026.12.22-0950';
 /* ---------- after an interruption (a phone call, Siri, another app): any tap brings the sound back ----------
    The iPhone can leave the audio engine suspended and the player paused after a call. A tap anywhere resumes both,
    but only for a source that was playing; nothing starts that the user had stopped. */
