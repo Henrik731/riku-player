@@ -516,6 +516,10 @@ body[data-finish="champagne"] .key[aria-current] { background: linear-gradient(1
     <details class="soundfold" id="soundFold" open>
       <summary><span class="sf-title">Sound settings</span><span class="sf-sum" id="sfSum"></span></summary>
     <div class="light stack" id="soundPanel">
+      <div class="row" id="eqRadioRow" hidden>
+        <label class="checkwrap"><input type="checkbox" id="eqRadio"> EQ for radio</label>
+        <span class="note" id="eqRadioNote" style="flex:1 1 220px"></span>
+      </div>
       <div class="row">
         <label class="label" for="profSel">Listening profile</label>
         <select id="profSel"></select>
@@ -1356,25 +1360,28 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
     pause() { if (!this.station) return; this.release(); this.epoch++; this.wanted = false; this.set('paused', 'Paused. Play reconnects to the live stream.'); }
     stop() { this.release(); this.epoch++; this.wanted = false; this.set('stopped', ''); }
     active() { return ['connecting', 'playing', 'buffering', 'recovering'].indexOf(this.state) >= 0; }
-    connect() {
+    /* Take over a connection that is already playing (see radioSwap), so that the sound does not stop in between. */
+    adopt(a, direct) { this.connect({ a: a, direct: direct }); }
+    connect(ready) {
       this.release();
-      const st = this.station, useEq = this.o.eqAvailable() && !this.noEq.has(st.url) && !this.tryDirect.has(st.url), gen = this.gen;
-      this.direct = !useEq; if (useEq) this.eqFailReason = ''; else if (this.noEq.has(st.url)) this.eqFailReason = this.noEq.get(st.url);
-      this.set(this.retries || this.alts || this.heard ? 'recovering' : 'connecting', this.retries > this.o.backoff.length || (this.heard && !this.retries) ? 'Reconnecting to ' + st.name + '…' : this.retries ? 'Reconnecting to ' + st.name + ' (attempt ' + this.retries + ' of ' + this.o.backoff.length + ')…' : 'Connecting to ' + st.name + (useEq ? '…' : ' without EQ…'));
+      const st = this.station, useEq = ready ? !ready.direct : this.o.eqAvailable(st) && !this.noEq.has(st.url) && !this.tryDirect.has(st.url), gen = this.gen;
+      this.direct = !useEq; if (useEq) this.eqFailReason = ''; else if (this.noEq.has(st.url)) this.eqFailReason = this.noEq.get(st.url); else if (!this.tryDirect.has(st.url)) this.eqFailReason = '';
+      if (!ready) this.set(this.retries || this.alts || this.heard ? 'recovering' : 'connecting', this.retries > this.o.backoff.length || (this.heard && !this.retries) ? 'Reconnecting to ' + st.name + '…' : this.retries ? 'Reconnecting to ' + st.name + ' (attempt ' + this.retries + ' of ' + this.o.backoff.length + ')…' : 'Connecting to ' + st.name + (useEq ? '…' : ' without EQ…'));
       // Reconnecting reuses the element the user started: a phone may refuse to start a new one without another tap.
       const pooled = this.pooled; this.pooled = null;
-      const a = pooled || (this.spare && this.spare.eq === useEq ? this.spare.a : this.o.createAudio()); this.a = a; this.spare = { a: a, eq: useEq }; a.preload = 'none';
+      const a = ready ? ready.a : pooled || (this.spare && this.spare.eq === useEq ? this.spare.a : this.o.createAudio(useEq)); this.a = a; this.spare = { a: a, eq: useEq }; a.preload = 'none';
       if (useEq) { a.crossOrigin = 'anonymous'; try { this.detach = this.o.attachEq(a); } catch (e) { this.noEq.set(st.url, 'the audio engine refused the stream'); return this.connect(); } }
       else this.o.prepareDirect(a);
       const on = (ev, fn) => { const h = () => { if (gen === this.gen) fn(); }; a.addEventListener(ev, h); this.evs.push([a, ev, h]); };
       let tBuf = null;
-      on('playing', () => {
+      const playing = () => {
         if (tBuf) { this.o.clearTimer(tBuf); tBuf = null; }
         this.interrupted = false; this.heard = true;
         if (!this.direct) this.eqOk.add(st.url); else if (this.tryDirect.has(st.url)) this.noEq.set(st.url, this.eqFailReason);   // direct works where the EQ connection did not
         if (this.state !== 'playing') { if (!this.since || this.state !== 'buffering') this.since = Date.now(); this.set('playing', this.direct ? 'Playing directly. EQ is bypassed for this station.' : 'Playing through the EQ engine.'); }
         if (!this.stableSet) { this.stableSet = true; this.timer(() => { this.retries = 0; this.lostAt = 0; this.stableSet = false; }, this.o.stableMs); }
-      });
+      };
+      on('playing', playing);
       on('waiting', () => { if (this.state === 'playing') { this.set('buffering', 'Buffering…'); tBuf = this.timer(() => this.fail('it kept buffering for ' + Math.round(this.o.bufferMs / 1000) + ' seconds'), this.o.bufferMs); } });
       /* Paused, but not by this player: a phone call, Siri, headphones or the car disconnecting. If the device resumes by itself, 'playing' follows. */
       on('pause', () => {
@@ -1382,10 +1389,11 @@ b){(new g(a)).read(b)},Reader:g,Config:q}},{"./ArrayFileReader":3,"./BlobFileRea
         if (tBuf) { this.o.clearTimer(tBuf); tBuf = null; }
         this.interrupted = true; this.set('paused', 'Paused by this device, for example for a call. Play reconnects to the live stream.');
       });
-      on('error', () => this.fail('the browser reported a media error' + (a.error && a.error.code ? ' (code ' + a.error.code + ')' : '')));
+      on('error', () => this.fail(a.why ? a.why : 'the browser reported a media error' + (a.error && a.error.code ? ' (code ' + a.error.code + ')' : '')));
       on('ended', () => this.fail('the stream ended unexpectedly'));
       this.stableSet = false;
       this.timer(() => { if (!this.interrupted && this.state !== 'playing' && this.state !== 'buffering') this.fail('no sound arrived within ' + Math.round(this.o.connectMs / 1000) + ' seconds'); }, this.o.connectMs);
+      if (ready) { this.state = 'buffering'; playing(); return; }
       a.src = st.url;
       let p; try { p = a.play(); } catch (e) { return this.fail('playback could not start'); }
       if (p && p.catch) p.catch((e) => {
@@ -1752,11 +1760,11 @@ const unlockedAudio = {};
 function unlockAudio() { for (const k of ['eq', 'direct']) if (!unlockedAudio[k]) { const a = unlockedAudio[k] = new Audio(); if (k === 'eq') a.crossOrigin = 'anonymous'; try { a.load(); } catch (e) {} } document.removeEventListener('click', unlockAudio, true); }
 document.addEventListener('click', unlockAudio, true);
 const srcNodes = new WeakMap();   // an audio element can be given to the engine only once, so its node is kept for reconnections
-function attachEngine(a) { let n = srcNodes.get(a); if (!n) { n = E.ctx.createMediaElementSource(a); srcNodes.set(a, n); } n.connect(E.eqIn); return () => { try { n.disconnect(); } catch (e) {} }; }
+function attachEngine(a) { if (a instanceof StreamAudio) { const o = a.node(); o.connect(E.eqIn); return () => { try { o.disconnect(); } catch (e) {} }; } let n = srcNodes.get(a); if (!n) { n = E.ctx.createMediaElementSource(a); srcNodes.set(a, n); } n.connect(E.eqIn); return () => { try { n.disconnect(); } catch (e) {} }; }
 function routing() {
   if (E.fatal) return { code: 'direct', cls: 'warn', chip: 'EQ BYPASSED', text: 'Direct playback: ' + E.fatal + '. The EQ, preamp and spectrum display are not in the signal path.' };
   if (state.mode === 'podcast' && pod.direct && podActive()) return { code: 'direct', cls: 'warn', chip: 'EQ BYPASSED', text: 'Direct podcast playback: ' + (pod.eqFail ? pod.eqFail + '.' : 'the audio engine is not available.') + ' The EQ, preamp and spectrum are bypassed for this episode. The setup below is selected but not applied.' };
-  if (state.mode === 'radio' && radio.direct && radio.active()) return { code: 'direct', cls: 'warn', chip: 'EQ BYPASSED', text: 'Direct radio playback: ' + (radio.eqFailReason ? 'the EQ-compatible connection to this station failed (' + radio.eqFailReason + '). Many stations do not permit audio processing by web pages.' : 'the audio engine is not available.') + ' The EQ, preamp and spectrum are bypassed. The setup below is selected but not applied.' };
+  if (state.mode === 'radio' && radio.direct && radio.active()) return { code: 'direct', cls: 'warn', chip: 'EQ BYPASSED', text: 'Direct radio playback: ' + (radioWhyDirect(radio.station) ? radioWhyDirect(radio.station) + '.' : radio.eqFailReason ? 'the EQ-compatible connection to this station failed (' + radio.eqFailReason + '). Many stations do not permit audio processing by web pages.' : 'the audio engine is not available.') + ' The EQ, preamp and spectrum are bypassed. The setup below is selected but not applied.' };
   if (!E.ctx) return { code: 'idle', cls: 'idle', chip: 'EQ IDLE', text: 'Setup selected. Processing starts with playback.' };
   if (E.ctx.state !== 'running') return { code: 'suspended', cls: 'warn', chip: 'AUDIO ' + E.ctx.state.toUpperCase(), text: 'The audio engine is ' + E.ctx.state + ', so nothing is being processed. Tap anywhere in the player to resume.' };
   if (E.eqError) return { code: 'error', cls: 'bad', chip: 'EQ ERROR', text: 'The EQ could not be built: ' + E.eqError + '. Audio passes through unprocessed.' };
@@ -2252,13 +2260,13 @@ function initRadio() {
   loadFavs();
   let lastState = '';
   radio = new RAD.Session({
-    createAudio: () => new Audio(),
-    eqAvailable: () => !!E.ctx && !E.fatal,
+    createAudio: (eq) => (eq && decodeOn() ? new StreamAudio() : new Audio()),
+    eqAvailable: radioCanEq,
     attachEq: attachEngine,
     prepareDirect: directVolume,
-    unlocked: (eq) => unlockedAudio[eq ? 'eq' : 'direct'] || null,
+    unlocked: (eq) => (eq && decodeOn() ? null : unlockedAudio[eq ? 'eq' : 'direct'] || null),
     findAlternatives: (st) => RAD.alternatives((p) => radioApi(p), st, { canHls: canHls }),
-    onChange: (s) => { renderTransport(); renderRadioStatus(); if (s.state !== lastState) { lastState = s.state; if (s.state === 'failed' || s.state === 'recovering' || (s.state === 'playing' && s.direct)) announce(s.msg); if (s.state === 'playing' && !s.direct) wakeEngine(); } },
+    onChange: (s) => { renderTransport(); renderRadioStatus(); if (s.state !== lastState) { lastState = s.state; if (s.state === 'failed' || s.state === 'recovering' || (s.state === 'playing' && s.direct)) announce(s.msg); if (s.state === 'playing') { if (!s.direct) wakeEngine(); setTimeout(radioRoute, 0); } } },
   });
   $('tabRadio').addEventListener('click', () => showTab('radio'));
   $('rForm').addEventListener('submit', (e) => { e.preventDefault(); rui.target = 50; radioSearch(); });
@@ -2702,7 +2710,7 @@ function renderStatus() {
   const r = routing(), chip = $('routeChip'), txt = $('routeText');
   kickSpectrum();
   chip.textContent = r.chip; chip.className = 'chip ' + r.cls;
-  $('radioRetryEq').hidden = !(state.mode === 'radio' && radio.direct && radio.station && radio.eqFailReason && radio.state !== 'stopped');
+  $('radioRetryEq').hidden = !(state.mode === 'radio' && radio.direct && radio.station && radio.eqFailReason && !radioWhyDirect(radio.station) && radio.state !== 'stopped');
   $('lampEq').className = 'lamp' + (r.code === 'configured' || r.code === 'measured' ? ' green' : r.code === 'error' ? ' red' : r.code === 'direct' || r.code === 'suspended' ? ' amber' : '');
   $('lampTone').className = 'lamp' + (state.eq.enabled && state.eq.tone.some((v) => v) ? (r.code === 'direct' ? ' amber' : ' blue') : '');
   $('lampRadio').className = 'lamp' + (state.mode !== 'radio' ? '' : radio.state === 'playing' ? ' green' : radio.state === 'failed' ? ' red' : radio.active() ? ' amber' : '');
@@ -3036,12 +3044,12 @@ function openCar() {
   car.open = true; car.lastFocus = document.activeElement;
   car.src = state.mode === 'podcast' ? 'podcast' : state.mode === 'radio' || (!state.queue.length && rui.favs.length) ? 'radio' : 'music';
   document.body.classList.add('car-open'); $('car').hidden = false; $('carNote').textContent = '';
-  renderCar(); carWake(); $('carPlay').focus();
+  renderCar(); carWake(); $('carPlay').focus(); radioRoute();
 }
 function closeCar() {
   car.open = false; document.body.classList.remove('car-open'); $('car').hidden = true;
   if (car.wake) { car.wake.release().catch(() => {}); car.wake = null; }
-  kickSpectrum();
+  kickSpectrum(); radioRoute();
   const f = car.lastFocus && document.contains(car.lastFocus) ? car.lastFocus : $('carBtn'); f.focus();
 }
 /* Car podcast tiles: continue the episode in progress, otherwise the newest one not yet played. */
@@ -3109,10 +3117,192 @@ function initLook() {
   for (const b of document.querySelectorAll('.swatch')) b.setAttribute('aria-pressed', String(b.dataset.finish === f));
 }
 
+/* ====================== radio decoded by RIKU itself (Safari) ======================
+   WebKit bug 180696: Safari plays a live stream but hands the audio engine silence, so there is no EQ and no level.
+   Here the stream is fetched, cut into MP3 or AAC frames, decoded with WebCodecs, converted to the engine's sample rate
+   and played gaplessly into the EQ. StreamAudio looks like an audio element to the radio session, so connecting,
+   reconnecting and falling back to direct playback are the same code as before. */
+const APPLE_ENGINE = navigator.vendor === 'Apple Computer, Inc.', TOUCH = navigator.maxTouchPoints > 1;
+function decodeOn() { return (APPLE_ENGINE || !!lab.force) && lab.eqRadio && 'AudioDecoder' in window; }
+function radioWhyDirect(st) {
+  if (!st || !decodeOn()) return '';
+  if (st.hls || /\.m3u8?(\?|$)/i.test(st.url)) return 'this station uses a format (HLS) that RIKU cannot process in Safari';
+  if (car.open) return 'car mode uses direct playback';
+  if ((TOUCH || lab.force) && document.hidden) return 'the screen is locked or another app is in front';
+  return '';
+}
+function radioCanEq(st) { return !!E.ctx && !E.fatal && !radioWhyDirect(st); }
+
+/* Continuous sample-rate conversion: 96-tap windowed sinc, exact ratio, state kept between blocks so that joints are inaudible. */
+class Resampler {
+  constructor(from, to, ch) {
+    const gcd = (a, b) => (b ? gcd(b, a % b) : a), k = gcd(from, to); this.L = to / k; this.M = from / k; this.ch = ch; this.T = 96; this.ph = 0; this.pos = 0;
+    this.x = Array.from({ length: ch }, () => new Float32Array(this.T / 2)); if (from === to) return;
+    const T = this.T, L = this.L, B = 8, fc = .5 * Math.min(1, to / from) - .027, I0 = (v) => { let s = 1, t = 1; for (let i = 1; i < 40; i++) { t *= (v / 2 / i) * (v / 2 / i); s += t; } return s; }, h = this.h = new Float32Array(L * T), b0 = I0(B);
+    for (let p = 0; p < L; p++) { let sum = 0; const row = new Float64Array(T); for (let j = 0; j < T; j++) { const d = j - (T / 2 - 1) - p / L, u = d / (T / 2), w = Math.abs(u) >= 1 ? 0 : I0(B * Math.sqrt(1 - u * u)) / b0; row[j] = (Math.abs(d) < 1e-9 ? 2 * fc : Math.sin(2 * Math.PI * fc * d) / (Math.PI * d)) * w; sum += row[j]; } for (let j = 0; j < T; j++) h[p * T + j] = row[j] / sum; }
+  }
+  run(blocks) {
+    if (this.L === this.M) return blocks;
+    const { T, L, M, h } = this; let out = null;
+    const x = this.x.map((old, c) => { const n = new Float32Array(old.length + blocks[c].length); n.set(old); n.set(blocks[c], old.length); return n; }), avail = x[0].length - T - this.pos, count = avail < 0 ? 0 : Math.floor((avail * L + (L - 1 - this.ph)) / M) + 1;
+    let pos, ph;
+    out = x.map((v) => { const o = new Float32Array(count); pos = this.pos; ph = this.ph; for (let i = 0; i < count; i++) { let a = 0; const r = ph * T; for (let j = 0; j < T; j++) a += h[r + j] * v[pos + j]; o[i] = a; ph += M; while (ph >= L) { ph -= L; pos++; } } return o; });
+    const cut = Math.min(pos, x[0].length); this.x = x.map((v) => v.slice(cut)); this.pos = pos - cut; this.ph = ph; return out;
+  }
+}
+const MP3_BR = [[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]];
+const ADTS_SR = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+/* One MP3 (Layer III) or ADTS AAC frame header at b[i]; null if there is none. */
+function frameAt(b, i) {
+  if (b[i] !== 0xff || (b[i + 1] & 0xe0) !== 0xe0) return null;
+  const layer = (b[i + 1] >> 1) & 3;
+  if (layer === 0) {
+    if ((b[i + 1] & 0xf6) !== 0xf0) return null;
+    const rate = ADTS_SR[(b[i + 2] >> 2) & 15], ch = ((b[i + 2] & 1) << 2) | (b[i + 3] >> 6), len = ((b[i + 3] & 3) << 11) | (b[i + 4] << 3) | (b[i + 5] >> 5);
+    return rate && len > 7 ? { len: len, rate: rate, ch: ch === 1 ? 1 : 2, codec: 'mp4a.40.' + ((b[i + 2] >> 6) + 1), n: 1024 } : null;
+  }
+  if (layer !== 1) return null;
+  const v = (b[i + 1] >> 3) & 3, bi = b[i + 2] >> 4, ri = (b[i + 2] >> 2) & 3; if (v === 1 || bi === 0 || bi === 15 || ri === 3) return null;
+  const rate = [44100, 48000, 32000][ri] >> (v === 3 ? 0 : v === 2 ? 1 : 2), br = MP3_BR[v === 3 ? 0 : 1][bi] * 1000;
+  return { len: Math.floor((v === 3 ? 144 : 72) * br / rate) + ((b[i + 2] >> 1) & 1), rate: rate, ch: b[i + 3] >> 6 === 3 ? 1 : 2, codec: 'mp3', n: v === 3 ? 1152 : 576 };
+}
+class StreamAudio extends EventTarget {
+  constructor() { super(); this.preload = 'none'; this.crossOrigin = ''; this.paused = true; this.ended = false; this.error = null; this.why = ''; this.hold = false; this.slept = false; this.job = null; this.url = ''; this.out = null; this.onCtx = () => this.ctxChanged(); }
+  get src() { return this.url; }
+  set src(v) { this.unload(); this.url = v; }
+  getAttribute(n) { return n === 'src' ? this.url || null : null; }
+  removeAttribute(n) { if (n === 'src') { this.unload(); this.url = ''; } }
+  load() { this.unload(); }
+  node() { if (!this.out) this.out = E.ctx.createGain(); return this.out; }
+  get currentTime() { const j = this.job; return j ? j.played + (j.run ? Math.max(0, Math.min(E.ctx.currentTime, j.next / j.fs) - j.t0) : 0) : 0; }
+  tell(ev) { this.dispatchEvent(new Event(ev)); }
+  pause() { if (this.paused) return; this.paused = true; this.unload(); setTimeout(() => this.tell('pause'), 0); }
+  async play() {
+    if (!this.url || !E.ctx) throw new DOMException('Nothing to play', 'NotSupportedError');
+    this.unload(); this.paused = this.ended = this.slept = false; this.why = '';
+    const c = E.ctx, j = this.job = { fs: c.sampleRate, ctrl: new AbortController(), bytes: new Uint8Array(0), locked: null, dec: null, ts: 0, errs: 0, frames: 0, junk: 0, rs: null, acc: null, accN: 0, q: [], qN: 0, need: 1.5, run: false, next: 0, t0: 0, played: 0, nodes: new Set(), done: '', timer: 0 };
+    if (c.state !== 'running') {
+      await Promise.race([c.resume().catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+      if (this.job !== j) return; if (c.state !== 'running') { this.paused = true; this.unload(); throw new DOMException('A tap is needed first', 'NotAllowedError'); }
+    }
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}   // iPhone: play even with the ring switch on silent, as an audio element does
+    c.addEventListener('statechange', this.onCtx); this.node().gain.value = 1;
+    j.timer = setInterval(() => this.check(j), 200);
+    this.pump(j);
+  }
+  unload() {
+    const j = this.job; if (!j) return; this.job = null; clearInterval(j.timer); try { j.ctrl.abort(); } catch (e) {}
+    if (j.dec && j.dec.state !== 'closed') { try { j.dec.close(); } catch (e) {} }
+    for (const n of j.nodes) { n.onended = null; try { n.stop(); n.disconnect(); } catch (e) {} } j.nodes.clear();
+    if (E.ctx) E.ctx.removeEventListener('statechange', this.onCtx);
+    try { if (navigator.audioSession) navigator.audioSession.type = 'auto'; } catch (e) {}
+  }
+  lose(j, why) { if (this.job !== j) return; this.unload(); this.why = why; this.tell('error'); }
+  /* A call or Siri stops the engine; when it runs again, the sound carries on by itself. */
+  ctxChanged() {
+    const j = this.job, up = E.ctx.state === 'running'; if (!j || !j.run || this.hold) return;
+    if (!up && !this.paused) { this.paused = this.slept = true; this.tell('pause'); } else if (up && this.slept) { this.paused = this.slept = false; this.tell('playing'); }
+  }
+  ahead(j) { return (j.run ? Math.max(0, j.next / j.fs - E.ctx.currentTime) : j.qN / j.fs) + j.accN / j.fs; }
+  async pump(j) {
+    let r;
+    try { r = await fetch(this.url, { signal: j.ctrl.signal, credentials: 'omit', cache: 'no-store' }); }
+    catch (e) { this.lose(j, navigator.onLine === false ? 'this device is offline' : 'the station does not let web pages read its stream, or cannot be reached'); return; }
+    if (this.job !== j) return;
+    const type = (r.headers.get('content-type') || '').toLowerCase();
+    if (!r.ok || !r.body) { this.lose(j, 'the station answered with error ' + r.status); return; }
+    if (/mpegurl|scpls|html|ogg|opus|flac|mp4|xml|json/.test(type)) { this.lose(j, 'the station uses a format that RIKU cannot decode itself (' + type.split(';')[0] + ')'); return; }
+    const rd = r.body.getReader();
+    try {
+      for (;;) {
+        while (this.job === j && this.ahead(j) > 20) await new Promise((k) => setTimeout(k, 400));
+        const { done, value } = await rd.read(); if (this.job !== j) return;
+        if (done) { j.done = 'ended'; break; }
+        if (!(await this.feed(j, value))) return;
+      }
+    } catch (e) { if (this.job !== j) return; j.done = 'error'; }
+    if (j.dec && j.dec.state === 'configured') { try { await j.dec.flush(); } catch (e) {} }
+    if (this.job === j) { this.push(j, true); if (!j.run && j.qN) this.begin(j); }      // play out what has arrived; check() then reports the end
+  }
+  async feed(j, more) {
+    const b = new Uint8Array(j.bytes.length + more.length); b.set(j.bytes); b.set(more, j.bytes.length); let i = 0;
+    while (i + 9 < b.length) {
+      const f = frameAt(b, i), k = j.locked, same = f && k && f.codec === k.codec && f.rate === k.rate;
+      if (!same) {                               // look for three consistent frames in a row before trusting a header
+        if (f) { const p = i + f.len, g = p + 9 < b.length ? frameAt(b, p) : 0, q = g ? p + g.len : 0, t = g ? (q + 9 < b.length ? frameAt(b, q) : 0) : g; if (g === 0 || t === 0) break; if (g && t && g.codec === f.codec && g.rate === f.rate && t.codec === f.codec && t.rate === f.rate) { j.locked = f; continue; } }
+        j.locked = null; i++; if (++j.junk > 262144) { this.lose(j, 'the station uses a format that RIKU cannot decode itself'); return false; } continue;
+      }
+      if (i + f.len > b.length) break;
+      if (!j.dec || j.dec.state !== 'configured' || j.cfg !== f.codec + f.rate + f.ch) { if (!(await this.open(j, f))) return false; }
+      try { j.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(j.ts), data: b.subarray(i, i + f.len) })); } catch (e) { j.errs++; }
+      j.ts += f.n / f.rate * 1e6; j.junk = 0; i += f.len;
+    }
+    j.bytes = b.slice(i); return this.job === j;
+  }
+  async open(j, f) {
+    const cfg = { codec: f.codec, sampleRate: f.rate, numberOfChannels: f.ch }; let ok = false;
+    try { ok = (await AudioDecoder.isConfigSupported(cfg)).supported; } catch (e) {}
+    if (this.job !== j) return false;
+    if (!ok || j.errs > 8) { this.lose(j, 'this browser could not decode the station'); return false; }
+    if (j.dec && j.dec.state === 'configured') { try { await j.dec.flush(); j.dec.close(); } catch (e) {} if (this.job !== j) return false; }
+    const d = j.dec = new AudioDecoder({ output: (a) => { if (this.job === j) this.pcm(j, a); a.close(); }, error: () => { if (j.dec === d) { j.errs++; j.dec = null; } } });
+    try { d.configure(cfg); j.cfg = f.codec + f.rate + f.ch; } catch (e) { this.lose(j, 'this browser could not decode the station'); return false; }
+    return true;
+  }
+  pcm(j, a) {
+    const n = a.numberOfFrames, ch = Math.min(2, a.numberOfChannels), p = []; j.errs = 0;
+    for (let c = 0; c < ch; c++) {
+      const o = new Float32Array(n);
+      try { a.copyTo(o, { planeIndex: c, format: 'f32-planar' }); }
+      catch (e) {                                  // engines that only copy in their own layout
+        const F = a.format || '', planar = /planar/.test(F), T = /^f32/.test(F) ? Float32Array : /^s16/.test(F) ? Int16Array : /^s32/.test(F) ? Int32Array : null; if (!T) { this.lose(j, 'this browser could not decode the station'); return; }
+        const w = planar ? 1 : a.numberOfChannels, raw = new T(n * w), g = T === Int16Array ? 1 / 32768 : T === Int32Array ? 1 / 2147483648 : 1; a.copyTo(raw, { planeIndex: planar ? c : 0 }); for (let i = 0; i < n; i++) o[i] = raw[i * w + (planar ? 0 : c)] * g;
+      }
+      p.push(o);
+    }
+    if (!j.rs || j.rsKey !== a.sampleRate + '/' + ch) { this.push(j, true); j.rs = new Resampler(a.sampleRate, j.fs, ch); j.rsKey = a.sampleRate + '/' + ch; }
+    const o = j.rs.run(p); if (!o[0].length) return;
+    if (!j.acc) j.acc = []; j.acc.push(o); j.accN += o[0].length; this.push(j, false);
+  }
+  /* Join small decoded pieces into blocks of about 0.2 s, then schedule them back to back on exact sample positions. */
+  push(j, all) {
+    if (!j.accN || (!all && j.accN < j.fs * .2)) return;
+    const ch = j.acc[0].length, b = E.ctx.createBuffer(ch, j.accN, j.fs); for (let c = 0; c < ch; c++) { const d = b.getChannelData(c); let k = 0; for (const o of j.acc) { d.set(o[c], k); k += o[c].length; } }
+    j.acc = []; j.accN = 0;
+    if (j.run) this.sched(j, b); else { j.q.push(b); j.qN += b.length; if (j.qN >= j.need * j.fs) this.begin(j); }
+  }
+  sched(j, b) { const n = E.ctx.createBufferSource(); n.buffer = b; n.connect(this.node()); n.start(j.next / j.fs); j.next += b.length; j.nodes.add(n); n.onended = () => { j.nodes.delete(n); n.disconnect(); }; }
+  begin(j) {
+    const c = E.ctx, g = this.node().gain; j.next = Math.ceil((c.currentTime + .1) * j.fs); j.t0 = j.next / j.fs; j.run = true;
+    g.cancelScheduledValues(0); g.setValueAtTime(0, c.currentTime); g.setValueAtTime(0, j.t0); g.linearRampToValueAtTime(1, j.t0 + .03);
+    const q = j.q; j.q = []; j.qN = 0; for (const b of q) this.sched(j, b); this.tell('playing');
+  }
+  check(j) {
+    if (this.job !== j || E.ctx.state !== 'running') return;
+    if (j.run && j.next / j.fs - E.ctx.currentTime < .05) { j.played = this.currentTime; j.run = false; if (!j.done) { j.need = 2; this.tell('waiting'); } }
+    if (!j.run && j.done && !j.qN) { const ev = j.done; if (ev === 'error') this.lose(j, 'the connection was lost'); else { this.unload(); this.ended = this.paused = true; this.tell('ended'); } }
+  }
+}
+/* Change between the two ways of playing while a station is on: the new connection starts first, then the old one is dropped. */
+let swapping = null;
+function radioRoute() {
+  if (!decodeOn() || state.mode !== 'radio' || radio.state !== 'playing' || !radio.station) return;
+  const st = radio.station, direct = !radioCanEq(st) || radio.noEq.has(st.url); if (swapping && swapping.gen === radio.gen && swapping.direct === direct) return;
+  if (swapping) swapping.drop(); if (radio.direct === direct) return;
+  const old = radio.a, un = unlockedAudio.direct, b = direct ? (un && un !== old && !un.getAttribute('src') ? un : new Audio()) : new StreamAudio();
+  const me = swapping = { gen: radio.gen, direct: direct, end: () => { clearTimeout(t); b.removeEventListener('playing', go); b.removeEventListener('error', me.drop); if (swapping === me) swapping = null; },
+    drop: () => { me.end(); try { b.pause(); b.removeAttribute('src'); b.load(); } catch (e) {} if (old instanceof StreamAudio && old.hold) { old.hold = false; old.ctxChanged(); } } };
+  const go = () => { if (radio.gen !== me.gen) { me.drop(); return; } me.end(); radio.adopt(b, direct); }, t = setTimeout(() => me.drop(), 15000);
+  if (direct && old instanceof StreamAudio) old.hold = true;          // the engine may stop as the screen locks: wait for the direct connection
+  b.addEventListener('playing', go); b.addEventListener('error', me.drop);
+  if (direct) directVolume(b);
+  b.src = st.url; Promise.resolve(b.play()).catch(() => me.drop());
+}
+
 /* ====================== RIKU Lab ====================== */
-const LAB_KEY = 'riku.lab.v1', lab = { display: 'vu', hiss: true, view: 'player', lib: 'lib' };
+const LAB_KEY = 'riku.lab.v1', lab = { display: 'vu', hiss: true, view: 'player', lib: 'lib', eqRadio: true };
 const VIEWS = ['player', 'radio', 'music', 'pod', 'settings'];
-try { const x = JSON.parse(localStorage.getItem(LAB_KEY) || 'null'); if (x) { if (x.display === 'spectrum') lab.display = 'spectrum'; if (x.hiss === false) lab.hiss = false; if (VIEWS.includes(x.view)) lab.view = x.view; if (x.lib === 'queue') lab.lib = 'queue'; } } catch (e) {}
+try { const x = JSON.parse(localStorage.getItem(LAB_KEY) || 'null'); if (x) { if (x.display === 'spectrum') lab.display = 'spectrum'; if (x.hiss === false) lab.hiss = false; if (x.eqRadio === false) lab.eqRadio = false; if (VIEWS.includes(x.view)) lab.view = x.view; if (x.lib === 'queue') lab.lib = 'queue'; } } catch (e) {}
 function saveLab() { try { localStorage.setItem(LAB_KEY, JSON.stringify(lab)); } catch (e) {} }
 
 /* ---------- VU meters ----------
@@ -3148,12 +3338,16 @@ function drawFace(w, h, dpr, words) {
   });
   return c;
 }
+function vuExplain(direct) {
+  const n = $('vuNote'); n.hidden = !direct; if (!direct) return;
+  const why = state.mode === 'radio' ? radioWhyDirect(radio.station) || radio.eqFailReason : pod.eqFail, t = 'EQ is bypassed, so there is no level to show' + (why ? ': ' + why.replace(', or cannot be reached', '') : '') + '.'; if (n.textContent !== t) n.textContent = t;
+}
 function drawMeters(cv, g, w, h, live, ts) {
   if (!vu.buf) vu.buf = new Float32Array(2048);
   const dt = Math.min(reduceMotion ? .5 : .1, Math.max(0, (ts - vu.last) / 1000)) || .016; vu.last = ts;
   vuMove(vu.l, live ? vuTarget(E.vuL) : 0, dt); vuMove(vu.r, live ? vuTarget(E.vuR) : 0, dt);
   if (!live && vu.l.x < .003 && vu.r.x < .003) vu.l.x = vu.r.x = vu.l.v = vu.r.v = 0;
-  const direct = (state.mode === 'radio' && radio.direct && radio.active()) || (state.mode === 'podcast' && pod.direct && podActive()), words = direct ? 'No level' : 'VU'; $('vuNote').hidden = !direct;
+  const direct = (state.mode === 'radio' && radio.direct && radio.active()) || (state.mode === 'podcast' && pod.direct && podActive()), words = direct ? 'No level' : 'VU'; vuExplain(direct);
   const dpr = window.devicePixelRatio || 1, key = [w, h, dpr, words, document.fonts ? document.fonts.status : ''].join(); if (vu.key !== key) { vu.key = key; vu.face = drawFace(w, h, dpr, words); }
   g.drawImage(vu.face, 0, 0, w, h);
   const gap = 10, fw = (w - gap) / 2;
@@ -3289,6 +3483,11 @@ function renderMini() {
 }
 function initLab() {
   setDisplay(lab.display); initDial();
+  if (APPLE_ENGINE) {
+    const box = $('eqRadio'), can = 'AudioDecoder' in window; $('eqRadioRow').hidden = false; box.checked = can && lab.eqRadio; box.disabled = !can;
+    $('eqRadioNote').textContent = can ? 'Lets your sound settings and the meters work with radio in Safari. Car mode and a locked screen use direct playback.' : 'Needs iOS or iPadOS 26, or Safari 26 on a Mac.';
+    box.addEventListener('change', () => { lab.eqRadio = box.checked; saveLab(); radio.noEq.clear(); if (state.mode === 'radio' && radio.active() && radio.original) startRadio(radio.original); });
+  }
   for (const id of ['dispBtn', 'meters', 'spectrum']) $(id).addEventListener('click', () => setDisplay(lab.display === 'vu' ? 'spectrum' : 'vu'));
   for (const k of $('keys').children) k.addEventListener('click', () => { if (k.dataset.view === lab.view) window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' }); else goView(k.dataset.view); });
   $('miniOpen').addEventListener('click', () => goView('player'));
@@ -3405,7 +3604,7 @@ function initProfiles() {
 }
 
 /* ---------- installable app: version, offline support, update notice ---------- */
-const RIKU_VERSION = '2026.12.22-0950';
+const RIKU_VERSION = '2026.12.23-2130';
 /* ---------- after an interruption (a phone call, Siri, another app): any tap brings the sound back ----------
    The iPhone can leave the audio engine suspended and the player paused after a call. A tap anywhere resumes both,
    but only for a source that was playing; nothing starts that the user had stopped. */
@@ -3452,7 +3651,7 @@ function initApp() {
   setInterval(silenceTick, 500);
   for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, resumeAfterInterruption, true);
   window.addEventListener('online', () => { radio.nudge(); podNudge(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && somethingWanted()) wakeEngine(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && somethingWanted()) wakeEngine(); radioRoute(); });
   const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
   $('versionLine').textContent = 'RIKU Lab · test version ' + RIKU_VERSION + (standalone ? ' · installed' : '');
   $('updateReload').addEventListener('click', () => location.reload());
@@ -3597,7 +3796,7 @@ if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawGraph)
 applySoundFold(); initLook(); initCar(); initMediaSession(); initProfiles();
 initRadio(); initPod(); initApp(); initBackup(); restoreLast(); initLab();
 const ready = startLibrary();
-window.__riku = { lab: lab, dial: dial, vu: vu, goView: goView, renderDial: renderDial, bkSave: bkSave, toggle: toggle, podResume: podResume, watch: watch, bkRestore: bkRestore, version: RIKU_VERSION, podBrowse: podBrowse, pod: pod, playEpisode: playEpisode, openShow: openShow, podSkip: podSkip, applySoundFold: applySoundFold, car: car, openCar: openCar, closeCar: closeCar, radioStep: radioStep, TONE: TONE, setCompact: setCompact, setFinish: setFinish, prof: prof, eqSnapshot: eqSnapshot, get radio() { return radio; }, rui: rui, startRadio: startRadio, radioSearch: radioSearch, BUILTIN: BUILTIN, ready: ready, lib: lib, ui: ui, L: L, importFiles: importFiles, isImporting: () => importing, libReady: () => libReady, state: state, E: E, el: el, D: D, play: play, stop: stop, next: next, loadDemo: loadDemo, measureLive: measureLive, selfTest: selfTest, rebuildEq: rebuildEq, routing: routing, headroom: headroom, loadBuiltin: (id) => { loadBuiltin(id); renderPresetSel(); renderFilters(); eqChanged(); }, applyImport: applyImport };
+window.__riku = { StreamAudio: StreamAudio, Resampler: Resampler, radioRoute: radioRoute, lab: lab, dial: dial, vu: vu, goView: goView, renderDial: renderDial, bkSave: bkSave, toggle: toggle, podResume: podResume, watch: watch, bkRestore: bkRestore, version: RIKU_VERSION, podBrowse: podBrowse, pod: pod, playEpisode: playEpisode, openShow: openShow, podSkip: podSkip, applySoundFold: applySoundFold, car: car, openCar: openCar, closeCar: closeCar, radioStep: radioStep, TONE: TONE, setCompact: setCompact, setFinish: setFinish, prof: prof, eqSnapshot: eqSnapshot, get radio() { return radio; }, rui: rui, startRadio: startRadio, radioSearch: radioSearch, BUILTIN: BUILTIN, ready: ready, lib: lib, ui: ui, L: L, importFiles: importFiles, isImporting: () => importing, libReady: () => libReady, state: state, E: E, el: el, D: D, play: play, stop: stop, next: next, loadDemo: loadDemo, measureLive: measureLive, selfTest: selfTest, rebuildEq: rebuildEq, routing: routing, headroom: headroom, loadBuiltin: (id) => { loadBuiltin(id); renderPresetSel(); renderFilters(); eqChanged(); }, applyImport: applyImport };
 })();
 </script>
 </body>
